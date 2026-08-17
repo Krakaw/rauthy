@@ -5,15 +5,20 @@ mod server;
 use crate::config::auth_options::Username;
 use crate::config::command::UserCommand;
 use crate::error::RauthyError;
-use crate::server::server::start;
+use crate::server::start;
 use clap::{Arg, ArgAction, ArgMatches, Command};
-use config::config::Config;
+use config::Config;
 use env_logger::Env;
 use regex::Regex;
 use std::collections::HashMap;
 use std::net::IpAddr;
 
-const VERSION: &'static str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn parse_ip(raw: &str) -> Result<IpAddr, RauthyError> {
+    raw.parse()
+        .map_err(|e| RauthyError::Config(format!("Invalid IP address {:?}: {}", raw, e)))
+}
 
 #[tokio::main]
 async fn main() -> Result<(), RauthyError> {
@@ -59,16 +64,16 @@ async fn main() -> Result<(), RauthyError> {
         if matches.get_flag("clear-tokens") {
             log::info!("Clearing tokens");
             config.auth_options.clear_tokens();
-        } else if matches.contains_id("remove-token") {
-            let token = matches
-                .get_one::<String>("remove-token")
-                .filter(|s| !s.is_empty())
-                .unwrap()
-                .clone();
+        } else if let Some(token) = matches.get_one::<String>("remove-token") {
+            if token.is_empty() {
+                return Err(RauthyError::Config(
+                    "--remove-token requires a non-empty token".to_string(),
+                ));
+            }
             log::info!("Removing token: {:?}", token);
-            config.auth_options.remove_token(&token);
-        } else if matches.contains_id("add-token") {
-            let token = matches.get_one::<String>("add-token").unwrap().clone();
+            config.auth_options.remove_token(token);
+        } else if let Some(token) = matches.get_one::<String>("add-token").cloned() {
+            // clap requires --username unless --remove-token/--clear-tokens is given.
             let username = matches.get_one::<String>("username").unwrap().clone();
             log::info!("Adding token: {:?}", token);
             config.auth_options.add_token(token, username.into());
@@ -84,7 +89,9 @@ async fn main() -> Result<(), RauthyError> {
 
     if let Some(matches) = matches.subcommand_matches("cmd") {
         if matches.get_flag("clear") {
-            let username = matches.get_one::<String>("username").map(|s| s.clone().into());
+            let username = matches
+                .get_one::<String>("username")
+                .map(|s| s.clone().into());
             config.auth_options.remove_all_commands(username.clone());
             log::info!(
                 "Clearing commands for {}",
@@ -93,7 +100,11 @@ async fn main() -> Result<(), RauthyError> {
             config.write().await?;
             return Ok(());
         }
-        let username: Username = matches.get_one::<String>("username").unwrap().clone().into();
+        let username: Username = matches
+            .get_one::<String>("username")
+            .unwrap()
+            .clone()
+            .into();
         let path = matches.get_one::<String>("path").cloned();
         let command = matches.get_one::<String>("command").unwrap().clone();
         let name = matches.get_one::<String>("name").cloned();
@@ -126,11 +137,8 @@ async fn main() -> Result<(), RauthyError> {
             config.auth_options.ips = HashMap::new();
             config.write().await?;
             return Ok(());
-        } else if matches.contains_id("add") {
-            let ip = matches
-                .get_one::<String>("add")
-                .map(|ip| ip.parse::<IpAddr>().unwrap())
-                .unwrap();
+        } else if let Some(raw) = matches.get_one::<String>("add") {
+            let ip = parse_ip(raw)?;
             let username: Option<Username> = matches
                 .get_one::<String>("username")
                 .filter(|u| !u.is_empty())
@@ -140,11 +148,8 @@ async fn main() -> Result<(), RauthyError> {
             config.write().await?;
             log::info!("Adding ip: {} for username: {:?}", ip, username);
             return Ok(());
-        } else if matches.contains_id("delete") {
-            let ip = matches
-                .get_one::<String>("delete")
-                .map(|ip| ip.parse::<IpAddr>().unwrap())
-                .unwrap();
+        } else if let Some(raw) = matches.get_one::<String>("delete") {
+            let ip = parse_ip(raw)?;
             config.auth_options.remove_ip(&ip);
             config.write().await?;
             log::info!("Removed IP address {}", ip);

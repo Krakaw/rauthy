@@ -68,7 +68,7 @@ impl AuthOptions {
     }
 
     pub fn check_token(&mut self, token: &String) -> Option<Username> {
-        self.tokens.get(token).map(|u| u.clone())
+        self.tokens.get(token).cloned()
     }
 
     pub fn add_token(&mut self, token: String, username: Username) {
@@ -84,9 +84,8 @@ impl AuthOptions {
     }
 
     pub fn add_command(&mut self, username: &Username, command: UserCommand) {
-        let command_name = command.name.clone();
-        if command_name.is_some() {
-            self.remove_command_by_name(username, command_name.unwrap());
+        if let Some(command_name) = command.name.clone() {
+            self.remove_command_by_name(username, command_name);
         }
         let commands = self.commands.entry(username.clone()).or_insert(vec![]);
         commands.push(command);
@@ -98,8 +97,8 @@ impl AuthOptions {
     }
 
     pub fn remove_all_commands(&mut self, username: Option<Username>) {
-        if username.is_some() {
-            self.commands.remove(&username.unwrap());
+        if let Some(username) = username {
+            self.commands.remove(&username);
         } else {
             self.commands.clear();
         }
@@ -107,10 +106,10 @@ impl AuthOptions {
 
     pub fn add_ip_and_user(&mut self, ip: IpAddr, username: Option<&Username>) {
         let entry = self.ips.entry(ip).or_insert(vec![]);
-        if let Some(username) = username {
-            if entry.iter().filter(|u| u == &username).count() == 0 {
-                entry.push(username.clone());
-            }
+        if let Some(username) = username
+            && entry.iter().filter(|u| u == &username).count() == 0
+        {
+            entry.push(username.clone());
         }
     }
 
@@ -148,12 +147,17 @@ mod tests {
     fn removes_only_the_named_command() {
         let user: Username = "bob".into();
         let mut opts = AuthOptions::default();
-        opts.commands
-            .insert(user.clone(), vec![cmd(Some("a")), cmd(Some("b")), cmd(None)]);
+        opts.commands.insert(
+            user.clone(),
+            vec![cmd(Some("a")), cmd(Some("b")), cmd(None)],
+        );
 
         opts.remove_command_by_name(&user, "a".to_string());
 
-        let names: Vec<_> = opts.commands[&user].iter().map(|c| c.name.clone()).collect();
+        let names: Vec<_> = opts.commands[&user]
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
         assert_eq!(names, vec![Some("b".to_string()), None]);
     }
 

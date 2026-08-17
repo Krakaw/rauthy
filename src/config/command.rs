@@ -16,9 +16,9 @@ impl UserCommand {
         if let Some(current_dir) = self.path.clone() {
             command.current_dir(current_dir);
         }
-        Ok(command
+        command
             .output()
-            .map_err(|e| RauthyError::CommandError(e.to_string()))?)
+            .map_err(|e| RauthyError::Command(e.to_string()))
     }
 }
 
