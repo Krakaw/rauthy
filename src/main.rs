@@ -1,5 +1,3 @@
-#![feature(drain_filter)]
-#![feature(option_result_contains)]
 mod config;
 mod error;
 mod server;

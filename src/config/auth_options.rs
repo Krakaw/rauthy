@@ -96,7 +96,7 @@ impl AuthOptions {
 
     pub fn remove_command_by_name(&mut self, username: &Username, command_name: String) {
         let commands = self.commands.entry(username.clone()).or_insert(vec![]);
-        commands.drain_filter(|c| c.name.contains(&command_name));
+        commands.retain(|c| c.name.as_deref() != Some(command_name.as_str()));
     }
 
     pub fn remove_command_by_index(&mut self, username: &Username, command_index: usize) {
@@ -134,10 +134,50 @@ impl AuthOptions {
 
     pub fn remove_domain_regex(&mut self, regex: &Regex) {
         let regex_str = regex.as_str();
-        self.domains.drain_filter(|e| e.as_str().eq(regex_str));
+        self.domains.retain(|e| !e.as_str().eq(regex_str));
     }
 
     pub fn clear_domain_regexes(&mut self) {
         self.domains = vec![];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cmd(name: Option<&str>) -> UserCommand {
+        UserCommand {
+            name: name.map(String::from),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn removes_only_the_named_command() {
+        let user: Username = "bob".into();
+        let mut opts = AuthOptions::default();
+        opts.commands
+            .insert(user.clone(), vec![cmd(Some("a")), cmd(Some("b")), cmd(None)]);
+
+        opts.remove_command_by_name(&user, "a".to_string());
+
+        let names: Vec<_> = opts.commands[&user].iter().map(|c| c.name.clone()).collect();
+        assert_eq!(names, vec![Some("b".to_string()), None]);
+    }
+
+    #[test]
+    fn removes_only_the_matching_domain_regex() {
+        let mut opts = AuthOptions::default();
+        opts.add_domain_regex(Regex::new("a.com").unwrap());
+        opts.add_domain_regex(Regex::new("b.com").unwrap());
+        opts.add_domain_regex(Regex::new("a.com").unwrap()); // add replaces, no dupes
+
+        assert_eq!(opts.domains.len(), 2);
+        opts.remove_domain_regex(&Regex::new("a.com").unwrap());
+        assert_eq!(
+            opts.domains.iter().map(|r| r.as_str()).collect::<Vec<_>>(),
+            vec!["b.com"]
+        );
     }
 }
