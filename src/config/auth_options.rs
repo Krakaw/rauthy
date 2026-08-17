@@ -1,8 +1,9 @@
 use crate::config::command::UserCommand;
+use base64::{Engine, engine::general_purpose::URL_SAFE};
 use regex::Regex;
-use serde::export::Formatter;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt::Formatter;
 use std::hash::Hash;
 use std::net::IpAddr;
 
@@ -18,10 +19,6 @@ impl std::fmt::Display for Username {
 impl PartialEq<String> for Username {
     fn eq(&self, other: &String) -> bool {
         &self.0 == other
-    }
-
-    fn ne(&self, other: &String) -> bool {
-        !self.eq(other)
     }
 }
 
@@ -53,7 +50,8 @@ impl AuthOptions {
     }
 
     pub fn add_password(&mut self, username: String, password: String) {
-        let encoded = base64::encode_config(format!("{}:{}", username, password), base64::URL_SAFE);
+        // Padded URL-safe base64 — existing auth.json files key passwords on this exact encoding.
+        let encoded = URL_SAFE.encode(format!("{}:{}", username, password));
         self.passwords.insert(encoded, username.into());
     }
 
@@ -97,13 +95,6 @@ impl AuthOptions {
     pub fn remove_command_by_name(&mut self, username: &Username, command_name: String) {
         let commands = self.commands.entry(username.clone()).or_insert(vec![]);
         commands.retain(|c| c.name.as_deref() != Some(command_name.as_str()));
-    }
-
-    pub fn remove_command_by_index(&mut self, username: &Username, command_index: usize) {
-        let commands = self.commands.entry(username.clone()).or_insert(vec![]);
-        if commands.len() > command_index {
-            commands.remove(command_index);
-        }
     }
 
     pub fn remove_all_commands(&mut self, username: Option<Username>) {
@@ -164,6 +155,14 @@ mod tests {
 
         let names: Vec<_> = opts.commands[&user].iter().map(|c| c.name.clone()).collect();
         assert_eq!(names, vec![Some("b".to_string()), None]);
+    }
+
+    #[test]
+    fn password_encoding_is_stable_across_base64_versions() {
+        let mut opts = AuthOptions::default();
+        opts.add_password("bob".to_string(), "pass".to_string());
+        // padded URL-safe base64 of "bob:pass" — existing auth.json files depend on this exact key
+        assert!(opts.passwords.contains_key("Ym9iOnBhc3M="));
     }
 
     #[test]

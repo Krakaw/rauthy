@@ -1,8 +1,6 @@
 use crate::config::auth_options::AuthOptions;
 use crate::error::RauthyError;
 use std::net::SocketAddr;
-use tokio::fs::File;
-use tokio::prelude::*; // for write_all()
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -16,18 +14,18 @@ pub struct Config {
 
 impl Config {
     pub async fn new() -> Result<Self, RauthyError> {
-        dotenv::dotenv().ok();
-        let listen: SocketAddr = dotenv::var("LISTEN")
+        dotenvy::dotenv().ok();
+        let listen: SocketAddr = dotenvy::var("LISTEN")
             .unwrap_or("127.0.0.1:3031".to_string())
             .parse()
             .unwrap();
-        let message = dotenv::var("BASIC_AUTH_MESSAGE").unwrap_or("Rauthy says no!".to_string());
-        let auth_file = dotenv::var("AUTH_FILE").ok();
-        let include_user_header = dotenv::var("INCLUDE_USER_HEADER")
+        let message = dotenvy::var("BASIC_AUTH_MESSAGE").unwrap_or("Rauthy says no!".to_string());
+        let auth_file = dotenvy::var("AUTH_FILE").ok();
+        let include_user_header = dotenvy::var("INCLUDE_USER_HEADER")
             .ok()
             .map(|b| b.parse().unwrap_or(false))
             .unwrap_or_else(|| false);
-        let ignore_ip = dotenv::var("IGNORE_IP")
+        let ignore_ip = dotenvy::var("IGNORE_IP")
             .ok()
             .map(|b| b.parse().unwrap_or(false))
             .unwrap_or_else(|| false);
@@ -54,9 +52,8 @@ impl Config {
 
     pub async fn write(&self) -> Result<(), RauthyError> {
         if let Some(auth_file) = self.auth_file.clone() {
-            let mut file = File::create(auth_file.clone()).await?;
             let json = serde_json::to_string(&self.auth_options)?;
-            file.write_all(json.as_bytes())
+            tokio::fs::write(&auth_file, json)
                 .await
                 .map_err(|_| RauthyError::ConfigError(format!("Error writing to {}", auth_file)))?;
             log::debug!("Successfully wrote {}", auth_file)

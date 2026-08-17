@@ -1,4 +1,4 @@
-FROM rust:1-slim-bookworm as builder
+FROM rust:1.97-slim-bookworm AS builder
 WORKDIR /usr/src/rauthy
 COPY . .
 RUN cargo build --release

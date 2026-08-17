@@ -1,6 +1,6 @@
 use crate::error::RauthyError;
-use serde::export::Formatter;
 use serde::{Deserialize, Serialize};
+use std::fmt::Formatter;
 use std::process::{Command, Output};
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]

@@ -2,7 +2,7 @@
 name = "Rauthy"
 version = "0.2.3"
 authors = ["Krakaw <41575888+Krakaw@users.noreply.github.com>"]
-edition = "2018"
+edition = "2024"
 
 [[bin]]
 name = "rauthy"
@@ -10,14 +10,14 @@ path = "src/main.rs"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-tokio = { version = "0.2", features = ["macros", "fs"] }
-warp = "0.2"
-dotenv = "0.15.0"
-base64 = "0.12.3"
-serde_json = "1.0"
-serde = { version = "1.0", features = ["derive"] }
-env_logger = "0.7.1"
-log = "0.4.11"
-clap = "3.0.0-beta.1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "sync"] }
+warp = { version = "0.4", features = ["server"] }
+dotenvy = "0.15"
+base64 = "0.23"
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+env_logger = "0.11"
+log = "0.4"
+clap = "4"
 regex = "1"
 serde_regex = "1"

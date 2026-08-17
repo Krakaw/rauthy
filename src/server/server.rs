@@ -292,5 +292,5 @@ async fn auth(
         }
     };
 
-    Ok(result.body("").unwrap())
+    Ok(result.body(String::new()).unwrap())
 }

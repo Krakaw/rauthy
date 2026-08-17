@@ -1,16 +1,11 @@
 use crate::error::RauthyError::ConfigError;
-use serde::export::Formatter;
 use std::error::Error;
-use std::fmt::{Display, Result};
-use warp::Rejection;
+use std::fmt::{Display, Formatter, Result};
 
 #[derive(Debug)]
 pub enum RauthyError {
-    Generic,
     CommandError(String),
-    ServerError(String),
     ConfigError(String),
-    UserCommandError(String),
     RegexError(String),
 }
 
@@ -20,10 +15,7 @@ impl Display for RauthyError {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         match self {
             RauthyError::CommandError(s) => write!(f, "Command Execution Error: {}", s),
-            RauthyError::ServerError(s) => write!(f, "Server Error: {}", s),
             RauthyError::ConfigError(s) => write!(f, "Config Error: {}", s),
-            RauthyError::Generic => write!(f, "General Error"),
-            RauthyError::UserCommandError(s) => write!(f, "User Command Error: {}", s),
             RauthyError::RegexError(s) => write!(f, "Regex Error: {}", s),
         }
     }
@@ -46,10 +38,6 @@ impl From<regex::Error> for RauthyError {
         Self::RegexError(e.to_string())
     }
 }
+// warp provides a blanket `impl<T: Reject> From<T> for Rejection`, so `?` on a RauthyError
+// inside a handler already converts.
 impl warp::reject::Reject for RauthyError {}
-
-impl From<RauthyError> for Rejection {
-    fn from(e: RauthyError) -> Self {
-        warp::reject::custom(e)
-    }
-}

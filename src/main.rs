@@ -6,7 +6,7 @@ use crate::config::auth_options::Username;
 use crate::config::command::UserCommand;
 use crate::error::RauthyError;
 use crate::server::server::start;
-use clap::{App, Arg, ArgMatches};
+use clap::{Arg, ArgAction, ArgMatches, Command};
 use config::config::Config;
 use env_logger::Env;
 use regex::Regex;
@@ -17,13 +17,13 @@ const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 
 #[tokio::main]
 async fn main() -> Result<(), RauthyError> {
-    env_logger::from_env(Env::default().default_filter_or("info")).init();
+    env_logger::Builder::from_env(Env::default().default_filter_or("info")).init();
     let matches = build_app();
 
     let mut config = Config::new().await?;
     if let Some(matches) = matches.subcommand_matches("user") {
-        let username = matches.value_of("username").unwrap().to_string();
-        let password = matches.value_of("password").unwrap().to_string();
+        let username = matches.get_one::<String>("username").unwrap().clone();
+        let password = matches.get_one::<String>("password").unwrap().clone();
         log::info!("Adding user: {}", username);
         config
             .auth_options
@@ -34,21 +34,15 @@ async fn main() -> Result<(), RauthyError> {
     }
 
     if let Some(matches) = matches.subcommand_matches("domain") {
-        if matches.is_present("clear-domains") {
+        if matches.get_flag("clear-domains") {
             log::info!("Clearing all domain regexes");
             config.auth_options.clear_domain_regexes();
-        } else if matches.is_present("remove-domain") {
-            let domain_regex = matches
-                .value_of("remove-domain")
-                .map(|s| Regex::new(s))
-                .unwrap()?;
+        } else if let Some(pattern) = matches.get_one::<String>("remove-domain") {
+            let domain_regex = Regex::new(pattern)?;
             log::info!("Removing domain regex: {:?}", domain_regex);
             config.auth_options.remove_domain_regex(&domain_regex);
-        } else if matches.is_present("add-domain") {
-            let domain_regex = matches
-                .value_of("add-domain")
-                .map(|s| Regex::new(s))
-                .unwrap()?;
+        } else if let Some(pattern) = matches.get_one::<String>("add-domain") {
+            let domain_regex = Regex::new(pattern)?;
             log::info!("Adding domain regex: {:?}", domain_regex);
             config.auth_options.add_domain_regex(domain_regex);
         } else {
@@ -62,23 +56,20 @@ async fn main() -> Result<(), RauthyError> {
     }
 
     if let Some(matches) = matches.subcommand_matches("bypass") {
-        if matches.is_present("clear-tokens") {
+        if matches.get_flag("clear-tokens") {
             log::info!("Clearing tokens");
             config.auth_options.clear_tokens();
-        } else if matches.is_present("remove-token") {
+        } else if matches.contains_id("remove-token") {
             let token = matches
-                .value_of("remove-token")
-                .map(|s| s.to_string())
+                .get_one::<String>("remove-token")
                 .filter(|s| !s.is_empty())
-                .unwrap();
+                .unwrap()
+                .clone();
             log::info!("Removing token: {:?}", token);
             config.auth_options.remove_token(&token);
-        } else if matches.is_present("add-token") {
-            let token = matches
-                .value_of("add-token")
-                .map(|s| s.to_string())
-                .unwrap();
-            let username = matches.value_of("username").map(|s| s.to_string()).unwrap();
+        } else if matches.contains_id("add-token") {
+            let token = matches.get_one::<String>("add-token").unwrap().clone();
+            let username = matches.get_one::<String>("username").unwrap().clone();
             log::info!("Adding token: {:?}", token);
             config.auth_options.add_token(token, username.into());
         } else {
@@ -92,8 +83,8 @@ async fn main() -> Result<(), RauthyError> {
     }
 
     if let Some(matches) = matches.subcommand_matches("cmd") {
-        if matches.is_present("clear") {
-            let username = matches.value_of("username").map(|s| s.to_string().into());
+        if matches.get_flag("clear") {
+            let username = matches.get_one::<String>("username").map(|s| s.clone().into());
             config.auth_options.remove_all_commands(username.clone());
             log::info!(
                 "Clearing commands for {}",
@@ -102,10 +93,10 @@ async fn main() -> Result<(), RauthyError> {
             config.write().await?;
             return Ok(());
         }
-        let username: Username = matches.value_of("username").unwrap().to_string().into();
-        let path = matches.value_of("path").map(|s| s.to_string());
-        let command = matches.value_of("command").unwrap().to_string();
-        let name = matches.value_of("name").map(|s| s.to_string());
+        let username: Username = matches.get_one::<String>("username").unwrap().clone().into();
+        let path = matches.get_one::<String>("path").cloned();
+        let command = matches.get_one::<String>("command").unwrap().clone();
+        let name = matches.get_one::<String>("name").cloned();
 
         log::info!(
             "Adding command for user: {} called: {:?} - `cd {:?} && {}`",
@@ -127,7 +118,7 @@ async fn main() -> Result<(), RauthyError> {
     }
 
     if let Some(matches) = matches.subcommand_matches("ip") {
-        if matches.is_present("clear") {
+        if matches.get_flag("clear") {
             log::info!(
                 "Clearing all {} IP addresses",
                 config.auth_options.ips.len()
@@ -135,23 +126,23 @@ async fn main() -> Result<(), RauthyError> {
             config.auth_options.ips = HashMap::new();
             config.write().await?;
             return Ok(());
-        } else if matches.is_present("add") {
+        } else if matches.contains_id("add") {
             let ip = matches
-                .value_of("add")
+                .get_one::<String>("add")
                 .map(|ip| ip.parse::<IpAddr>().unwrap())
                 .unwrap();
             let username: Option<Username> = matches
-                .value_of("username")
+                .get_one::<String>("username")
                 .filter(|u| !u.is_empty())
-                .map(|u| u.into());
+                .map(|u| u.clone().into());
 
             config.auth_options.add_ip_and_user(ip, username.as_ref());
             config.write().await?;
             log::info!("Adding ip: {} for username: {:?}", ip, username);
             return Ok(());
-        } else if matches.is_present("delete") {
+        } else if matches.contains_id("delete") {
             let ip = matches
-                .value_of("delete")
+                .get_one::<String>("delete")
                 .map(|ip| ip.parse::<IpAddr>().unwrap())
                 .unwrap();
             config.auth_options.remove_ip(&ip);
@@ -166,141 +157,129 @@ async fn main() -> Result<(), RauthyError> {
 }
 
 fn build_app() -> ArgMatches {
-    App::new("rauthy")
+    Command::new("rauthy")
         .version(VERSION)
         .author("Krakaw <41575888+Krakaw@users.noreply.github.com>")
         .about("An auth proxy service")
         .subcommand(
-            App::new("user")
+            Command::new("user")
                 .about("Add basic auth users")
                 .arg(
-                    Arg::with_name("username")
+                    Arg::new("username")
                         .short('u')
                         .required(true)
-                        .takes_value(true)
-                        .about("Adds a username for basic auth"),
+                        .help("Adds a username for basic auth"),
                 )
                 .arg(
-                    Arg::with_name("password")
+                    Arg::new("password")
                         .short('p')
                         .required(true)
-                        .takes_value(true)
-                        .about("Adds a password for basic auth"),
+                        .help("Adds a password for basic auth"),
                 ),
         )
         .subcommand(
-            App::new("domain")
+            Command::new("domain")
                 .about("Add a domain regex to bypass auth")
                 .arg(
-                    Arg::with_name("remove-domain")
+                    Arg::new("remove-domain")
                         .short('r')
-                        .takes_value(true)
-                        .about("Remove a domain regex that bypasses auth"),
+                        .help("Remove a domain regex that bypasses auth"),
                 )
                 .arg(
-                    Arg::with_name("add-domain")
+                    Arg::new("add-domain")
                         .short('a')
-                        .takes_value(true)
-                        .about("Adds a domain regex to bypass auth"),
+                        .help("Adds a domain regex to bypass auth"),
                 )
                 .arg(
-                    Arg::with_name("clear-domains")
+                    Arg::new("clear-domains")
                         .short('c')
-                        .about("Removes all domain regex bypasses"),
+                        .action(ArgAction::SetTrue)
+                        .help("Removes all domain regex bypasses"),
                 ),
         )
         .subcommand(
-            App::new("bypass")
+            Command::new("bypass")
                 .about("Manage bypass tokens")
                 .arg(
-                    Arg::with_name("username")
+                    Arg::new("username")
                         .short('u')
-                        .takes_value(true)
-                        .required_unless_one(&["remove-token", "clear-tokens"])
-                        .about("Username for the token"),
+                        .required_unless_present_any(["remove-token", "clear-tokens"])
+                        .help("Username for the token"),
                 )
                 .arg(
-                    Arg::with_name("add-token")
+                    Arg::new("add-token")
                         .short('a')
-                        .takes_value(true)
-                        .about("Adds a bypass token available as a query parameter"),
+                        .help("Adds a bypass token available as a query parameter"),
                 )
                 .arg(
-                    Arg::with_name("remove-token")
+                    Arg::new("remove-token")
                         .short('r')
-                        .takes_value(true)
-                        .about("Removes a bypass token"),
+                        .help("Removes a bypass token"),
                 )
                 .arg(
-                    Arg::with_name("clear-tokens")
+                    Arg::new("clear-tokens")
                         .short('c')
-                        .about("Clears the bypass tokens"),
+                        .action(ArgAction::SetTrue)
+                        .help("Clears the bypass tokens"),
                 ),
         )
         .subcommand(
-            App::new("cmd")
+            Command::new("cmd")
                 .about("Add a command for a user")
                 .arg(
-                    Arg::with_name("username")
+                    Arg::new("username")
                         .short('u')
-                        .required_unless("clear")
-                        .takes_value(true)
-                        .about("Adds a command for this username"),
+                        .required_unless_present("clear")
+                        .help("Adds a command for this username"),
                 )
+                .arg(Arg::new("name").short('n').help("A name for the command"))
                 .arg(
-                    Arg::with_name("name")
-                        .short('n')
-                        .takes_value(true)
-                        .about("A name for the command"),
-                )
-                .arg(
-                    Arg::with_name("command")
+                    Arg::new("command")
                         .short('c')
-                        .required_unless("clear")
-                        .takes_value(true)
-                        .about("The command to be executed"),
+                        .required_unless_present("clear")
+                        .help("The command to be executed"),
                 )
                 .arg(
-                    Arg::with_name("path")
+                    Arg::new("path")
                         .short('p')
                         .required(false)
-                        .takes_value(true)
-                        .about("The path for command execution"),
+                        .help("The path for command execution"),
                 )
                 .arg(
-                    Arg::with_name("clear").short('C').about(
-                        "Clear all commands for this user if supplied otherwise all commands",
-                    ),
+                    Arg::new("clear")
+                        .short('C')
+                        .action(ArgAction::SetTrue)
+                        .help(
+                            "Clear all commands for this user if supplied otherwise all commands",
+                        ),
                 ),
         )
         .subcommand(
-            App::new("ip")
+            Command::new("ip")
                 .about("Manage ip addresses")
                 .arg(
-                    Arg::with_name("delete")
+                    Arg::new("delete")
                         .short('d')
-                        .required_unless_one(&["add", "clear"])
-                        .takes_value(true)
-                        .about("Delete an authorized IP"),
+                        .required_unless_present_any(["add", "clear"])
+                        .help("Delete an authorized IP"),
                 )
                 .arg(
-                    Arg::with_name("add")
+                    Arg::new("add")
                         .short('a')
-                        .required_unless_one(&["delete", "clear"])
-                        .takes_value(true)
-                        .about("Add an authorized IP"),
+                        .required_unless_present_any(["delete", "clear"])
+                        .help("Add an authorized IP"),
                 )
                 .arg(
-                    Arg::with_name("username")
+                    Arg::new("username")
                         .short('u')
                         .requires("add")
-                        .takes_value(true)
-                        .about("Add a username for the IP address"),
+                        .help("Add a username for the IP address"),
                 )
                 .arg(
-                    Arg::with_name("clear")
+                    Arg::new("clear")
                         .short('C')
-                        .about("Clear all IP addresses"),
+                        .action(ArgAction::SetTrue)
+                        .help("Clear all IP addresses"),
                 ),
         )
         .get_matches()
