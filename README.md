@@ -30,7 +30,7 @@ There are multiple ways to authenticate against Rauthy
 ##### Domain matching bypass
 
 ```bash
-curl https://raw.githubusercontent.com/Krakaw/rauthy/master/.env.sample -o .env
+curl https://raw.githubusercontent.com/Krakaw/rauthy/main/.env.sample -o .env
 # Add a username and password
 rauthy user -u username -p password
 # Add an optional command to be run on successful auth
