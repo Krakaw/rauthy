@@ -22,6 +22,8 @@ fn parse_ip(raw: &str) -> Result<IpAddr, RauthyError> {
 
 #[tokio::main]
 async fn main() -> Result<(), RauthyError> {
+    // Before the logger, so RUST_LOG works from .env too. Config::new() calls this again; it's a no-op.
+    dotenvy::dotenv().ok();
     env_logger::Builder::from_env(Env::default().default_filter_or("info")).init();
     let matches = build_app();
 
@@ -166,9 +168,60 @@ fn build_app() -> ArgMatches {
         .version(VERSION)
         .author("Krakaw <41575888+Krakaw@users.noreply.github.com>")
         .about("An auth proxy service")
+        .long_about(
+            "An auth proxy service, designed to sit behind nginx `auth_request` or similar.\n\
+             \n\
+             Run with no subcommand to start the server. The subcommands edit the auth file \
+             ($AUTH_FILE) in place and exit; a running server picks up the changes on GET /reload.",
+        )
+        .after_help("Run `rauthy --help` for environment variables, endpoints and examples.")
+        .after_long_help(
+            "ENVIRONMENT (read from the environment or a .env file):\n  \
+               LISTEN              Address to bind [default: 127.0.0.1:3031]\n  \
+               AUTH_FILE           JSON file storing users/tokens/IPs/domains. Without it, \
+                                   nothing is persisted and subcommands are no-ops\n  \
+               BASIC_AUTH_MESSAGE  WWW-Authenticate realm message [default: \"Rauthy says no!\"]\n  \
+               INCLUDE_USER_HEADER Return the matched username as X-Rauthy-User [default: false]\n  \
+               IGNORE_IP           Never auto-authorize by client IP [default: false]\n  \
+               RUST_LOG            Log level: error|warn|info|debug|trace [default: info]\n\
+             \n\
+             ENDPOINTS:\n  \
+               GET /status         Health check, always 200\n  \
+               GET /reload         Re-read AUTH_FILE from disk\n  \
+               POST /user          Add a user as JSON: {username, password?, token?, command?}\n  \
+               GET /*              Everything else is an auth check: 200 if authorized, else 401\n\
+             \n\
+             Auth responses always carry X-Rauthy-Authenticated (True/False); a 200 also carries \
+             X-Rauthy-Auth-Type naming which rule matched.\n\
+             \n\
+             AUTHORIZATION (first match wins):\n  \
+               1. Host header matches a domain regex (see `domain`)\n  \
+               2. Client IP is on the allow list (see `ip`), unless IGNORE_IP=true\n  \
+               3. Basic auth via the Authorization header (see `user`)\n  \
+               4. Bypass token as ?token=<token> (see `bypass`)\n  \
+               5. Bypass token in the x-bypass-token header\n  \
+               6. Bypass token as the last path segment, e.g. /foo/bar/<token>\n\
+             \n\
+             The client IP is taken from http-client-ip, else x-forwarded-for. On any successful \
+             auth other than by IP, that IP is added to the allow list and the user's commands run.\n\
+             \n\
+             EXAMPLES:\n  \
+               rauthy                                       Start the server\n  \
+               LISTEN=0.0.0.0:3031 RUST_LOG=debug rauthy     Start it verbosely on all interfaces\n  \
+               rauthy user -u alice -p hunter2               Add/replace a basic auth user\n  \
+               rauthy bypass -u alice -a s3cret-token        Add a bypass token for alice\n  \
+               curl 'http://localhost:3031/?token=s3cret-token'\n  \
+               curl -H 'x-bypass-token: s3cret-token' http://localhost:3031/\n  \
+               curl -u alice:hunter2 http://localhost:3031/",
+        )
         .subcommand(
             Command::new("user")
                 .about("Add basic auth users")
+                .long_about(
+                    "Add or replace a basic auth user. Any existing passwords for the username \
+                     are removed first, so a user has exactly one password.",
+                )
+                .after_help("Example:\n  rauthy user -u alice -p hunter2")
                 .arg(
                     Arg::new("username")
                         .short('u')
@@ -185,6 +238,19 @@ fn build_app() -> ArgMatches {
         .subcommand(
             Command::new("domain")
                 .about("Add a domain regex to bypass auth")
+                .long_about(
+                    "Manage regexes matched against the request's Host header. A match authorizes \
+                     the request outright, with no user attached — so no commands run and no IP is \
+                     added to the allow list. The pattern is unanchored: `example.com` also matches \
+                     `evil-example.com.attacker.net`. Anchor it (`^example\\.com$`) unless you mean \
+                     otherwise.",
+                )
+                .after_help(
+                    "Examples:\n  \
+                       rauthy domain -a '^(.*\\.)?example\\.com$'\n  \
+                       rauthy domain -r '^(.*\\.)?example\\.com$'\n  \
+                       rauthy domain -c",
+                )
                 .arg(
                     Arg::new("remove-domain")
                         .short('r')
@@ -205,16 +271,32 @@ fn build_app() -> ArgMatches {
         .subcommand(
             Command::new("bypass")
                 .about("Manage bypass tokens")
+                .long_about(
+                    "Manage bypass tokens. A token authorizes a request as its owning user when \
+                     passed as ?token=<token>, as an x-bypass-token header, or as the final path \
+                     segment. Tokens are stored verbatim and never expire — remove them explicitly.",
+                )
+                .after_help(
+                    "Examples:\n  \
+                       rauthy bypass -u alice -a s3cret-token\n  \
+                       rauthy bypass -r s3cret-token\n  \
+                       rauthy bypass -c\n\
+                     \n\
+                     Using it:\n  \
+                       curl 'http://localhost:3031/?token=s3cret-token'\n  \
+                       curl -H 'x-bypass-token: s3cret-token' http://localhost:3031/\n  \
+                       curl http://localhost:3031/any/path/s3cret-token",
+                )
                 .arg(
                     Arg::new("username")
                         .short('u')
                         .required_unless_present_any(["remove-token", "clear-tokens"])
-                        .help("Username for the token"),
+                        .help("Username the token authenticates as"),
                 )
                 .arg(
                     Arg::new("add-token")
                         .short('a')
-                        .help("Adds a bypass token available as a query parameter"),
+                        .help("Adds a bypass token, usable as ?token=, x-bypass-token, or a path suffix"),
                 )
                 .arg(
                     Arg::new("remove-token")
@@ -231,6 +313,17 @@ fn build_app() -> ArgMatches {
         .subcommand(
             Command::new("cmd")
                 .about("Add a command for a user")
+                .long_about(
+                    "Manage shell commands run on every successful authentication for a user \
+                     (except IP-only auth). Adding a command with an existing -n name replaces it.",
+                )
+                .after_help(
+                    "Examples:\n  \
+                       rauthy cmd -u alice -n wol -c 'wakeonlan aa:bb:cc:dd:ee:ff'\n  \
+                       rauthy cmd -u alice -n deploy -p /srv/app -c './deploy.sh'\n  \
+                       rauthy cmd -u alice -C   Clear alice's commands\n  \
+                       rauthy cmd -C            Clear every user's commands",
+                )
                 .arg(
                     Arg::new("username")
                         .short('u')
@@ -262,6 +355,18 @@ fn build_app() -> ArgMatches {
         .subcommand(
             Command::new("ip")
                 .about("Manage ip addresses")
+                .long_about(
+                    "Manage the IP allow list. Any request from a listed IP is authorized without \
+                     credentials, so the list grows on its own: every successful password or token \
+                     auth adds the client's IP. Clear it when a lease changes hands. Set \
+                     IGNORE_IP=true to disable IP auth entirely.",
+                )
+                .after_help(
+                    "Examples:\n  \
+                       rauthy ip -a 192.168.1.50 -u alice\n  \
+                       rauthy ip -d 192.168.1.50\n  \
+                       rauthy ip -C",
+                )
                 .arg(
                     Arg::new("delete")
                         .short('d')
