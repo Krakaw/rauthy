@@ -2,7 +2,6 @@ use crate::config::auth_options::{AuthOptions, Username};
 use crate::config::command::UserCommand;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::fmt::Formatter;
 use std::net::IpAddr;
 
@@ -58,8 +57,7 @@ impl Mutation {
     pub fn apply(&self, options: &mut AuthOptions) {
         match self {
             Mutation::SetPassword { username, password } => {
-                options.remove_password_by_user(username.to_string());
-                options.add_password(username.to_string(), password.clone());
+                options.set_password(username, password)
             }
             Mutation::AddToken { username, token } => {
                 options.add_token(token.clone(), username.clone())
@@ -75,7 +73,7 @@ impl Mutation {
             Mutation::ClearCommands { username } => options.remove_all_commands(username.clone()),
             Mutation::AddIp { ip, username } => options.add_ip_and_user(*ip, username.as_ref()),
             Mutation::RemoveIp { ip } => options.remove_ip(ip),
-            Mutation::ClearIps => options.ips = HashMap::new(),
+            Mutation::ClearIps => options.clear_ips(),
         }
     }
 }

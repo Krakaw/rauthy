@@ -1,9 +1,9 @@
-use crate::client;
 use crate::config::Config;
 use crate::config::auth_options::Username;
 use crate::config::command::UserCommand;
 use crate::config::mutation::Mutation;
 use crate::error::RauthyError;
+use crate::protocol::{ADMIN_HEADER, ADMIN_OK, MUTATE_PATH};
 use crate::server::AuthenticationType::{
     BasicAuth, BypassTokenHeader, BypassTokenPath, BypassTokenQuery, ClientIp, Unauthenticated,
 };
@@ -25,6 +25,30 @@ pub struct AddUser {
     pub command: Option<UserCommand>,
 }
 
+impl AddUser {
+    /// The changes this request describes, empty when it asks for nothing.
+    fn mutations(self) -> Vec<Mutation> {
+        let username: Username = self.username.trim().into();
+        let mut mutations = Vec::new();
+        if let Some(password) = self.password.filter(|p| !p.is_empty()) {
+            mutations.push(Mutation::SetPassword {
+                username: username.clone(),
+                password,
+            });
+        }
+        if let Some(token) = self.token.filter(|t| !t.is_empty()) {
+            mutations.push(Mutation::AddToken {
+                username: username.clone(),
+                token,
+            });
+        }
+        if let Some(command) = self.command {
+            mutations.push(Mutation::AddCommand { username, command });
+        }
+        mutations
+    }
+}
+
 #[derive(Deserialize, Default)]
 struct AuthQuery {
     token: Option<String>,
@@ -40,8 +64,6 @@ enum AuthenticationType {
     Unauthenticated,
     DomainRegex,
 }
-
-pub const ADMIN_HEADER: &str = "x-rauthy-admin";
 
 /// Comparison that does not return early, so a wrong token cannot be discovered a byte at a time.
 fn secret_eq(a: &str, b: &str) -> bool {
@@ -123,7 +145,7 @@ pub async fn start(config: Config) -> Result<(), RauthyError> {
         .and(admin_guard(admin_token.clone()))
         .and(config.clone())
         .and_then(reload_config);
-    let mutate_route = warp::path(client::MUTATE_PATH)
+    let mutate_route = warp::path(MUTATE_PATH)
         .and(warp::post())
         .and(admin_guard(admin_token.clone()))
         .and(warp::body::json())
@@ -159,7 +181,7 @@ pub async fn reload_config(config: Arc<Mutex<Config>>) -> Result<impl Reply, war
     let new_conf = Config::new().await?;
     let mut config = config.lock().await;
     config.auth_options = new_conf.auth_options;
-    Ok(StatusCode::OK)
+    Ok(ADMIN_OK)
 }
 
 /// Applies a change sent by the cli. While the server is running it is the only writer of the
@@ -169,11 +191,9 @@ pub async fn mutate(
     config: Arc<Mutex<Config>>,
 ) -> Result<impl Reply, warp::Rejection> {
     let mut config = config.lock().await;
-    config.apply(&mutation).await?;
-    log::info!("Applied change from the cli: {}", mutation);
-    // 204, never 200: the catch-all auth route below answers any method on any path, so the cli
-    // needs a status it could not possibly have gotten from an auth check.
-    Ok(StatusCode::NO_CONTENT)
+    log::info!("Applying change from the cli: {}", mutation);
+    config.apply([mutation]).await?;
+    Ok(ADMIN_OK)
 }
 
 #[derive(Debug)]
@@ -185,37 +205,18 @@ pub async fn add_user(
     user: AddUser,
     config: Arc<Mutex<Config>>,
 ) -> Result<impl Reply, warp::Rejection> {
-    let mut config = config.lock().await;
     let username = user.username.trim().to_string();
     if username.is_empty() {
         log::error!("Empty username");
         return Err(warp::reject::custom(InvalidUserName));
     }
-    let mut mutations = Vec::new();
-    if let Some(password) = user.password.filter(|p| !p.is_empty()) {
-        mutations.push(Mutation::SetPassword {
-            username: username.clone().into(),
-            password,
-        });
-    }
-    if let Some(token) = user.token.filter(|t| !t.is_empty()) {
-        mutations.push(Mutation::AddToken {
-            username: username.clone().into(),
-            token,
-        });
-    }
-    if let Some(command) = user.command {
-        mutations.push(Mutation::AddCommand {
-            username: username.clone().into(),
-            command,
-        });
-    }
 
+    let mutations = user.mutations();
+    let mut config = config.lock().await;
     for mutation in &mutations {
-        mutation.apply(&mut config.auth_options);
         log::info!("{}", mutation);
     }
-    config.write().await?;
+    config.apply(mutations).await?;
     log::info!("Stored user details for: {}", username);
     Ok(StatusCode::CREATED)
 }

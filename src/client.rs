@@ -1,6 +1,6 @@
 use crate::config::mutation::Mutation;
 use crate::error::RauthyError;
-use crate::server::ADMIN_HEADER;
+use crate::protocol::{ADMIN_HEADER, ADMIN_OK, MUTATE_PATH};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, StatusCode};
@@ -10,9 +10,15 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 use tokio::net::TcpStream;
 
-pub const MUTATE_PATH: &str = "mutate";
-
 const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What became of a change the cli tried to hand to a server.
+pub enum Delivery {
+    /// The server applied it and wrote the auth file.
+    Applied,
+    /// Nothing was listening, so the caller may write the auth file itself.
+    NothingListening,
+}
 
 /// `LISTEN` is a *bind* address, and `0.0.0.0` / `[::]` mean "every interface" — which is not
 /// something you can dial. Reach a server bound that way over loopback.
@@ -29,92 +35,96 @@ fn dial_address(listen: SocketAddr) -> SocketAddr {
 }
 
 /// Hands `mutation` to a running server so that it, and only it, writes the auth file.
-///
-/// Returns `Ok(false)` only when nothing is listening — the caller's cue that it is safe to edit
-/// the file directly. Every other failure is an error rather than a fallback: if something *is*
-/// answering on that port, editing the file behind its back would be lost the moment it writes.
 pub async fn send(
     listen: SocketAddr,
     admin_token: Option<&str>,
     mutation: &Mutation,
-) -> Result<bool, RauthyError> {
+) -> Result<Delivery, RauthyError> {
     let addr = dial_address(listen);
-    let stream = match tokio::time::timeout(TIMEOUT, TcpStream::connect(addr)).await {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(e)) if e.kind() == ErrorKind::ConnectionRefused => {
-            log::debug!("Nothing listening on {}", addr);
-            return Ok(false);
-        }
-        Ok(Err(e)) => {
-            return Err(RauthyError::Client(format!(
-                "Could not connect to {}: {}",
-                addr, e
-            )));
-        }
-        Err(_) => {
-            return Err(RauthyError::Client(format!(
-                "Timed out connecting to {}",
-                addr
-            )));
-        }
-    };
-
     let body = serde_json::to_vec(mutation)?;
-    let exchange = async {
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .map_err(|e| RauthyError::Client(e.to_string()))?;
-        tokio::spawn(async move {
-            if let Err(e) = connection.await {
-                log::debug!("Connection to the server closed: {}", e);
-            }
-        });
 
-        let mut request = Request::builder()
-            .method("POST")
-            .uri(format!("/{}", MUTATE_PATH))
-            .header("host", addr.to_string())
-            .header("content-type", "application/json");
-        // Without a token the server accepts admin requests from loopback clients only, which is
-        // where we already are in the usual case of the cli running alongside the server.
-        if let Some(token) = admin_token {
-            request = request.header(ADMIN_HEADER, token);
+    tokio::time::timeout(TIMEOUT, async {
+        let Some(stream) = connect(addr).await? else {
+            return Ok(Delivery::NothingListening);
+        };
+        let (status, body) = exchange(stream, addr, admin_token, body).await?;
+        interpret(addr, status, body)
+    })
+    .await
+    .map_err(|_| RauthyError::Client(format!("Timed out talking to {}", addr)))?
+}
+
+/// `Ok(None)` when nothing is listening — the caller's cue that it is safe to edit the auth file
+/// directly. Every other failure is an error rather than a fallback: if something *is* answering
+/// on that port, editing the file behind its back would be lost the moment it writes.
+async fn connect(addr: SocketAddr) -> Result<Option<TcpStream>, RauthyError> {
+    match TcpStream::connect(addr).await {
+        Ok(stream) => Ok(Some(stream)),
+        Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+            log::debug!("Nothing listening on {}", addr);
+            Ok(None)
         }
-        let request = request
-            .body(Full::new(Bytes::from(body)))
-            .map_err(|e| RauthyError::Client(e.to_string()))?;
+        Err(e) => Err(RauthyError::Client(format!(
+            "Could not connect to {}: {}",
+            addr, e
+        ))),
+    }
+}
 
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(|e| RauthyError::Client(e.to_string()))?;
-        let status = response.status();
-        // Only ever shown in an error message, and whatever is on the port may not be rauthy —
-        // keep enough to identify it without pasting a whole html error page at the user.
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .map(|b| {
-                let body = String::from_utf8_lossy(&b.to_bytes()).trim().to_string();
-                match body.char_indices().nth(200) {
-                    Some((cut, _)) => format!("{}...", &body[..cut]),
-                    None => body,
-                }
-            })
-            .unwrap_or_default();
-        Ok::<_, RauthyError>((status, body))
-    };
-
-    let (status, body) = tokio::time::timeout(TIMEOUT, exchange)
+async fn exchange(
+    stream: TcpStream,
+    addr: SocketAddr,
+    admin_token: Option<&str>,
+    body: Vec<u8>,
+) -> Result<(StatusCode, String), RauthyError> {
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
-        .map_err(|_| RauthyError::Client(format!("Timed out talking to {}", addr)))??;
+        .map_err(|e| RauthyError::Client(e.to_string()))?;
+    tokio::spawn(async move {
+        if let Err(e) = connection.await {
+            log::debug!("Connection to the server closed: {}", e);
+        }
+    });
 
-    // Only ever 204. The server's catch-all auth route answers *any* method on *any* path, so a
-    // 200 here means we reached something that is not a /mutate handler — an older rauthy that
-    // authorized us by IP, say — and treating that as success would silently drop the change.
-    if status == StatusCode::NO_CONTENT {
-        return Ok(true);
+    let mut request = Request::builder()
+        .method("POST")
+        .uri(format!("/{}", MUTATE_PATH))
+        .header("host", addr.to_string())
+        .header("content-type", "application/json");
+    // Without a token the server accepts admin requests from loopback clients only, which is
+    // where we already are in the usual case of the cli running alongside the server.
+    if let Some(token) = admin_token {
+        request = request.header(ADMIN_HEADER, token);
+    }
+    let request = request
+        .body(Full::new(Bytes::from(body)))
+        .map_err(|e| RauthyError::Client(e.to_string()))?;
+
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|e| RauthyError::Client(e.to_string()))?;
+    let status = response.status();
+    // Only ever shown in an error message, and whatever is on the port may not be rauthy — keep
+    // enough to identify it without pasting a whole html error page at the user.
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .map(|b| {
+            let body = String::from_utf8_lossy(&b.to_bytes()).trim().to_string();
+            match body.char_indices().nth(200) {
+                Some((cut, _)) => format!("{}...", &body[..cut]),
+                None => body,
+            }
+        })
+        .unwrap_or_default();
+    Ok((status, body))
+}
+
+fn interpret(addr: SocketAddr, status: StatusCode, body: String) -> Result<Delivery, RauthyError> {
+    if status == ADMIN_OK {
+        return Ok(Delivery::Applied);
     }
 
     // The admin guard rejects rather than refuses, so a bad token lands on the auth route and

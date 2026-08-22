@@ -50,8 +50,10 @@ EnvironmentFile=-/etc/rauthy/rauthy.env
 ExecStart=/usr/local/bin/rauthy
 # Re-reads AUTH_FILE without dropping connections, for hand-edits of the file; changes made with
 # the CLI need no reload. The URL must match LISTEN above. The header is ignored when ADMIN_TOKEN
-# is unset, and required when it is set.
-ExecReload=/usr/bin/curl -fsS -o /dev/null -H "x-rauthy-admin: ${ADMIN_TOKEN}" http://127.0.0.1:3031/reload
+# is unset, and required when it is set. A wrong token falls through to an ordinary auth check,
+# which answers 200 - so this tests for the 204 that only a real reload returns, rather than
+# trusting `curl -f` and reporting a reload that never happened. %% is a literal % to systemd.
+ExecReload=/bin/sh -c 'test "$(curl -sS -o /dev/null -w %%{http_code} -H "x-rauthy-admin: $ADMIN_TOKEN" http://127.0.0.1:3031/reload)" = 204'
 
 Restart=on-failure
 RestartSec=5s

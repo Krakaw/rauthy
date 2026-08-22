@@ -62,10 +62,18 @@ impl Config {
         }
     }
 
-    /// Applies `mutation` and persists the result. The single place an edit reaches the auth
-    /// file, whether it arrived over HTTP or from the CLI editing the file directly.
-    pub async fn apply(&mut self, mutation: &Mutation) -> Result<(), RauthyError> {
-        mutation.apply(&mut self.auth_options);
+    /// Applies `mutations` and persists the result. The single place an edit reaches the auth
+    /// file, whether it arrived over HTTP or from the cli editing the file directly.
+    ///
+    /// Takes a batch so that a request describing several edits reaches disk as one write,
+    /// rather than leaving the file half-updated if a later edit fails.
+    pub async fn apply(
+        &mut self,
+        mutations: impl IntoIterator<Item = Mutation>,
+    ) -> Result<(), RauthyError> {
+        for mutation in mutations {
+            mutation.apply(&mut self.auth_options);
+        }
         self.write().await
     }
 
