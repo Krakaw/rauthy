@@ -39,8 +39,8 @@ pub struct AuthOptions {
 }
 
 impl AuthOptions {
-    pub fn from_string(str: String) -> Self {
-        serde_json::from_str(str.as_str()).unwrap_or_default()
+    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(json)
     }
 
     /// Gives the user exactly one password, replacing any they already had.

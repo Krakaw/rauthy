@@ -19,10 +19,13 @@ async fn main() -> Result<(), RauthyError> {
     env_logger::Builder::from_env(Env::default().default_filter_or("info")).init();
     let matches = cli::command().get_matches();
 
-    let mut config = Config::new().await?;
-    match cli::mutation_from(&matches)? {
+    let mut config = Config::from_env().await?;
+    match cli::mutation_from(&matches) {
         Some(mutation) => deliver(&mut config, mutation).await,
-        None => start(config).await,
+        None => {
+            config.load().await?;
+            start(config).await
+        }
     }
 }
 
@@ -33,6 +36,9 @@ async fn deliver(config: &mut Config, mutation: Mutation) -> Result<(), RauthyEr
     match client::send(config.listen, config.admin_token.as_deref(), &mutation).await? {
         Delivery::Applied => log::info!("Server applied: {}", mutation),
         Delivery::NothingListening => {
+            // Only now is the file ours to read: with a server up it owns both the file and the
+            // state, and we never touched either.
+            config.load().await?;
             log::info!("No server running, editing the auth file: {}", mutation);
             config.apply([mutation]).await?;
         }

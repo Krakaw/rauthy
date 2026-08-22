@@ -1,34 +1,28 @@
 use crate::config::auth_options::Username;
 use crate::config::command::UserCommand;
 use crate::config::mutation::Mutation;
-use crate::error::RauthyError;
-use clap::{Arg, ArgAction, ArgMatches, Command};
+use clap::builder::NonEmptyStringValueParser;
+use clap::{Arg, ArgAction, ArgGroup, ArgMatches, Command, value_parser};
 use regex::Regex;
 use std::net::IpAddr;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-fn parse_ip(raw: &str) -> Result<IpAddr, RauthyError> {
-    raw.parse()
-        .map_err(|e| RauthyError::Config(format!("Invalid IP address {:?}: {}", raw, e)))
-}
-
-fn no_parameters() -> RauthyError {
-    RauthyError::Config("No parameters supplied".to_string())
-}
-
 /// The one change the arguments describe, or `None` when no subcommand was given and the caller
 /// should start the server instead.
-pub fn mutation_from(matches: &ArgMatches) -> Result<Option<Mutation>, RauthyError> {
-    let mutation = match matches.subcommand() {
-        Some(("user", matches)) => user_mutation(matches),
-        Some(("domain", matches)) => domain_mutation(matches)?,
-        Some(("bypass", matches)) => bypass_mutation(matches)?,
-        Some(("cmd", matches)) => cmd_mutation(matches),
-        Some(("ip", matches)) => ip_mutation(matches)?,
-        _ => return Ok(None),
-    };
-    Ok(Some(mutation))
+///
+/// Infallible: every argument is validated by the spec in [`command`], so a value read here is
+/// already a parsed `IpAddr` or `Regex`, and clap has enforced that exactly one action was asked
+/// for. Bad input is reported by clap as a usage error, before this is reached.
+pub fn mutation_from(matches: &ArgMatches) -> Option<Mutation> {
+    match matches.subcommand() {
+        Some(("user", matches)) => Some(user_mutation(matches)),
+        Some(("domain", matches)) => Some(domain_mutation(matches)),
+        Some(("bypass", matches)) => Some(bypass_mutation(matches)),
+        Some(("cmd", matches)) => Some(cmd_mutation(matches)),
+        Some(("ip", matches)) => Some(ip_mutation(matches)),
+        _ => None,
+    }
 }
 
 fn user_mutation(matches: &ArgMatches) -> Mutation {
@@ -43,46 +37,38 @@ fn user_mutation(matches: &ArgMatches) -> Mutation {
     }
 }
 
-fn domain_mutation(matches: &ArgMatches) -> Result<Mutation, RauthyError> {
+fn domain_mutation(matches: &ArgMatches) -> Mutation {
     if matches.get_flag("clear-domains") {
-        Ok(Mutation::ClearDomains)
-    } else if let Some(pattern) = matches.get_one::<String>("remove-domain") {
-        Ok(Mutation::RemoveDomain {
-            pattern: Regex::new(pattern)?,
-        })
-    } else if let Some(pattern) = matches.get_one::<String>("add-domain") {
-        Ok(Mutation::AddDomain {
-            pattern: Regex::new(pattern)?,
-        })
+        Mutation::ClearDomains
+    } else if let Some(pattern) = matches.get_one::<Regex>("remove-domain") {
+        Mutation::RemoveDomain {
+            pattern: pattern.clone(),
+        }
     } else {
-        Err(no_parameters())
+        // The "action" group requires exactly one of the three.
+        Mutation::AddDomain {
+            pattern: matches.get_one::<Regex>("add-domain").unwrap().clone(),
+        }
     }
 }
 
-fn bypass_mutation(matches: &ArgMatches) -> Result<Mutation, RauthyError> {
+fn bypass_mutation(matches: &ArgMatches) -> Mutation {
     if matches.get_flag("clear-tokens") {
-        Ok(Mutation::ClearTokens)
+        Mutation::ClearTokens
     } else if let Some(token) = matches.get_one::<String>("remove-token") {
-        if token.is_empty() {
-            return Err(RauthyError::Config(
-                "--remove-token requires a non-empty token".to_string(),
-            ));
-        }
-        Ok(Mutation::RemoveToken {
+        Mutation::RemoveToken {
             token: token.clone(),
-        })
-    } else if let Some(token) = matches.get_one::<String>("add-token").cloned() {
-        // clap requires --username unless --remove-token/--clear-tokens is given.
-        Ok(Mutation::AddToken {
+        }
+    } else {
+        // The "action" group requires exactly one of the three, and --username with this one.
+        Mutation::AddToken {
             username: matches
                 .get_one::<String>("username")
                 .unwrap()
                 .clone()
                 .into(),
-            token,
-        })
-    } else {
-        Err(no_parameters())
+            token: matches.get_one::<String>("add-token").unwrap().clone(),
+        }
     }
 }
 
@@ -104,21 +90,22 @@ fn cmd_mutation(matches: &ArgMatches) -> Mutation {
     }
 }
 
-fn ip_mutation(matches: &ArgMatches) -> Result<Mutation, RauthyError> {
+fn ip_mutation(matches: &ArgMatches) -> Mutation {
     if matches.get_flag("clear") {
-        Ok(Mutation::ClearIps)
-    } else if let Some(raw) = matches.get_one::<String>("add") {
-        Ok(Mutation::AddIp {
-            ip: parse_ip(raw)?,
+        Mutation::ClearIps
+    } else if let Some(ip) = matches.get_one::<IpAddr>("add") {
+        Mutation::AddIp {
+            ip: *ip,
             username: matches
                 .get_one::<String>("username")
                 .filter(|u| !u.is_empty())
                 .map(|u| u.clone().into()),
-        })
-    } else if let Some(raw) = matches.get_one::<String>("delete") {
-        Ok(Mutation::RemoveIp { ip: parse_ip(raw)? })
+        }
     } else {
-        Err(no_parameters())
+        // The "action" group requires exactly one of the three.
+        Mutation::RemoveIp {
+            ip: *matches.get_one::<IpAddr>("delete").unwrap(),
+        }
     }
 }
 
@@ -159,14 +146,14 @@ pub fn command() -> Command {
                GET /reload         Re-read AUTH_FILE from disk, for hand-edits (admin)\n  \
                POST /mutate        Apply one change from the cli (admin)\n  \
                POST /user          Add a user as JSON: {username, password?, token?, \
-                                   command?} (admin)\n  \
+                                   command?}; 201 on success (admin)\n  \
                GET /*              Everything else is an auth check: 200 if authorized, else 401\n\
              \n\
              The endpoints marked (admin) need ADMIN_TOKEN when it is set, and answer only \
-             loopback clients when it is not. They answer 204 on success, never 200: a caller \
-             that fails the admin check falls through to an ordinary auth check, so a visitor \
-             who asks a proxy in front of rauthy for /reload gets an auth decision rather than a \
-             reload - and 204 is how a caller tells the two apart.\n\
+             loopback clients when it is not. A caller that fails the admin check falls through \
+             to an ordinary auth check, so a visitor who asks a proxy in front of rauthy for \
+             /reload gets an auth decision rather than a reload - which is why /reload and \
+             /mutate answer 204 rather than 200, so a caller can tell the two apart.\n\
              \n\
              Auth responses always carry X-Rauthy-Authenticated (True/False); a 200 also carries \
              X-Rauthy-Auth-Type naming which rule matched.\n\
@@ -228,14 +215,21 @@ pub fn command() -> Command {
                        rauthy domain -r '^(.*\\.)?example\\.com$'\n  \
                        rauthy domain -c",
                 )
+                .group(
+                    ArgGroup::new("action")
+                        .args(["remove-domain", "add-domain", "clear-domains"])
+                        .required(true),
+                )
                 .arg(
                     Arg::new("remove-domain")
                         .short('r')
+                        .value_parser(value_parser!(Regex))
                         .help("Remove a domain regex that bypasses auth"),
                 )
                 .arg(
                     Arg::new("add-domain")
                         .short('a')
+                        .value_parser(value_parser!(Regex))
                         .help("Adds a domain regex to bypass auth"),
                 )
                 .arg(
@@ -264,6 +258,11 @@ pub fn command() -> Command {
                        curl -H 'x-bypass-token: s3cret-token' http://localhost:3031/\n  \
                        curl http://localhost:3031/any/path/s3cret-token",
                 )
+                .group(
+                    ArgGroup::new("action")
+                        .args(["add-token", "remove-token", "clear-tokens"])
+                        .required(true),
+                )
                 .arg(
                     Arg::new("username")
                         .short('u')
@@ -273,11 +272,13 @@ pub fn command() -> Command {
                 .arg(
                     Arg::new("add-token")
                         .short('a')
+                        .value_parser(NonEmptyStringValueParser::new())
                         .help("Adds a bypass token, usable as ?token=, x-bypass-token, or a path suffix"),
                 )
                 .arg(
                     Arg::new("remove-token")
                         .short('r')
+                        .value_parser(NonEmptyStringValueParser::new())
                         .help("Removes a bypass token"),
                 )
                 .arg(
@@ -344,16 +345,21 @@ pub fn command() -> Command {
                        rauthy ip -d 192.168.1.50\n  \
                        rauthy ip -C",
                 )
+                .group(
+                    ArgGroup::new("action")
+                        .args(["delete", "add", "clear"])
+                        .required(true),
+                )
                 .arg(
                     Arg::new("delete")
                         .short('d')
-                        .required_unless_present_any(["add", "clear"])
+                        .value_parser(value_parser!(IpAddr))
                         .help("Delete an authorized IP"),
                 )
                 .arg(
                     Arg::new("add")
                         .short('a')
-                        .required_unless_present_any(["delete", "clear"])
+                        .value_parser(value_parser!(IpAddr))
                         .help("Add an authorized IP"),
                 )
                 .arg(
@@ -375,11 +381,16 @@ pub fn command() -> Command {
 mod tests {
     use super::*;
 
-    fn mutation(args: &[&str]) -> Result<Option<Mutation>, RauthyError> {
+    fn mutation(args: &[&str]) -> Option<Mutation> {
         let matches = command()
             .try_get_matches_from(args)
-            .expect("arguments should parse");
+            .unwrap_or_else(|e| panic!("{:?} should parse: {}", args, e));
         mutation_from(&matches)
+    }
+
+    /// Whether the argument spec itself refuses these arguments.
+    fn rejected(args: &[&str]) -> bool {
+        command().try_get_matches_from(args).is_err()
     }
 
     #[test]
@@ -421,22 +432,33 @@ mod tests {
         ];
 
         for (args, expected) in cases {
-            let parsed = mutation(&args).unwrap_or_else(|e| panic!("{:?}: {}", args, e));
-            let parsed = parsed.unwrap_or_else(|| panic!("{:?} produced no mutation", args));
+            let parsed =
+                mutation(&args).unwrap_or_else(|| panic!("{:?} produced no mutation", args));
             assert_eq!(parsed.to_string(), expected, "for {:?}", args);
         }
     }
 
     #[test]
     fn no_subcommand_means_start_the_server() {
-        assert!(mutation(&["rauthy"]).unwrap().is_none());
+        assert!(mutation(&["rauthy"]).is_none());
     }
 
+    /// The builders above are infallible only because the spec refuses bad input first. If any
+    /// of these start parsing, a builder's `unwrap` becomes reachable.
     #[test]
-    fn a_subcommand_with_no_parameters_is_an_error() {
-        // clap enforces one of add/delete/clear for `ip`, so only these two can reach the check.
-        assert!(mutation(&["rauthy", "domain"]).is_err());
-        assert!(mutation(&["rauthy", "bypass", "-u", "alice"]).is_err());
+    fn the_spec_refuses_what_the_builders_assume() {
+        // exactly one action per subcommand
+        assert!(rejected(&["rauthy", "domain"]));
+        assert!(rejected(&["rauthy", "bypass", "-u", "alice"]));
+        assert!(rejected(&["rauthy", "ip"]));
+        assert!(rejected(&["rauthy", "domain", "-a", "a.com", "-c"]));
+        // values are parsed and validated by the spec
+        assert!(rejected(&["rauthy", "ip", "-a", "not-an-ip"]));
+        assert!(rejected(&["rauthy", "domain", "-a", "(unclosed"]));
+        assert!(rejected(&["rauthy", "bypass", "-r", ""]));
+        assert!(rejected(&["rauthy", "bypass", "-u", "alice", "-a", ""]));
+        // a command still needs its user and its command
+        assert!(rejected(&["rauthy", "cmd", "-u", "alice"]));
     }
 
     #[test]

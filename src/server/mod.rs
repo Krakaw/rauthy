@@ -7,6 +7,7 @@ use crate::protocol::{ADMIN_HEADER, ADMIN_OK, MUTATE_PATH};
 use crate::server::AuthenticationType::{
     BasicAuth, BypassTokenHeader, BypassTokenPath, BypassTokenQuery, ClientIp, Unauthenticated,
 };
+use bytes::Bytes;
 use serde::Deserialize;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
@@ -26,9 +27,16 @@ pub struct AddUser {
 }
 
 impl AddUser {
-    /// The changes this request describes, empty when it asks for nothing.
-    fn mutations(self) -> Vec<Mutation> {
-        let username: Username = self.username.trim().into();
+    /// The changes this request describes, or why it describes none.
+    ///
+    /// Owns what a well-formed request is, so that no caller has to know the username is the
+    /// trimmed field or that a request asking for nothing is not a create.
+    fn mutations(self) -> Result<Vec<Mutation>, String> {
+        let username = self.username.trim();
+        if username.is_empty() {
+            return Err("The request has no username".to_string());
+        }
+        let username: Username = username.into();
         let mut mutations = Vec::new();
         if let Some(password) = self.password.filter(|p| !p.is_empty()) {
             mutations.push(Mutation::SetPassword {
@@ -45,7 +53,11 @@ impl AddUser {
         if let Some(command) = self.command {
             mutations.push(Mutation::AddCommand { username, command });
         }
-        mutations
+
+        if mutations.is_empty() {
+            return Err("The request asks for no password, token or command".to_string());
+        }
+        Ok(mutations)
     }
 }
 
@@ -148,13 +160,13 @@ pub async fn start(config: Config) -> Result<(), RauthyError> {
     let mutate_route = warp::path(MUTATE_PATH)
         .and(warp::post())
         .and(admin_guard(admin_token.clone()))
-        .and(warp::body::json())
+        .and(warp::body::bytes())
         .and(config.clone())
         .and_then(mutate);
     let user_route = warp::path("user")
         .and(warp::post())
         .and(admin_guard(admin_token))
-        .and(warp::body::json())
+        .and(warp::body::bytes())
         .and(config.clone())
         .and_then(add_user);
     let auth_route = warp::any()
@@ -176,49 +188,89 @@ pub async fn start(config: Config) -> Result<(), RauthyError> {
     Ok(())
 }
 
+/// What every admin handler answers with. Matches the auth route's `Response<String>`.
+type AdminResponse = warp::http::Response<String>;
+
+/// Answers an admin request.
+///
+/// Admin handlers must never signal failure by rejecting: a rejection falls through to the
+/// catch-all auth route below and comes back as an auth decision, so a failed write would reach
+/// the cli as a 200 or a 401. Only [`admin_guard`] rejects, because falling through is exactly
+/// what it wants.
+fn admin_reply(outcome: Result<StatusCode, RauthyError>) -> AdminResponse {
+    match outcome {
+        Ok(status) => Builder::new()
+            .status(status)
+            .body(String::new())
+            .expect("status and empty body are always a valid response"),
+        Err(e) => {
+            log::error!("{}", e);
+            Builder::new()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(e.to_string())
+                .expect("status and message body are always a valid response")
+        }
+    }
+}
+
+fn bad_request(message: String) -> AdminResponse {
+    log::error!("{}", message);
+    Builder::new()
+        .status(StatusCode::BAD_REQUEST)
+        .body(message)
+        .expect("status and message body are always a valid response")
+}
+
+/// Parses an admin request body, so that a malformed one is answered as a 400 rather than
+/// rejected into the auth route.
+fn parse_body<T: serde::de::DeserializeOwned>(body: &Bytes) -> Result<T, String> {
+    serde_json::from_slice(body).map_err(|e| format!("Could not parse the request body: {}", e))
+}
+
 pub async fn reload_config(config: Arc<Mutex<Config>>) -> Result<impl Reply, warp::Rejection> {
     log::info!("Reloading config");
-    let new_conf = Config::new().await?;
     let mut config = config.lock().await;
-    config.auth_options = new_conf.auth_options;
-    Ok(ADMIN_OK)
+    Ok(admin_reply(config.reload().await.map(|()| ADMIN_OK)))
 }
 
 /// Applies a change sent by the cli. While the server is running it is the only writer of the
 /// auth file, so the cli hands its edits here rather than editing the file underneath us.
 pub async fn mutate(
-    mutation: Mutation,
+    body: Bytes,
     config: Arc<Mutex<Config>>,
 ) -> Result<impl Reply, warp::Rejection> {
+    let mutation: Mutation = match parse_body(&body) {
+        Ok(mutation) => mutation,
+        Err(message) => return Ok(bad_request(message)),
+    };
     let mut config = config.lock().await;
     log::info!("Applying change from the cli: {}", mutation);
-    config.apply([mutation]).await?;
-    Ok(ADMIN_OK)
+    Ok(admin_reply(
+        config.apply([mutation]).await.map(|()| ADMIN_OK),
+    ))
 }
 
-#[derive(Debug)]
-struct InvalidUserName;
-
-impl warp::reject::Reject for InvalidUserName {}
-
 pub async fn add_user(
-    user: AddUser,
+    body: Bytes,
     config: Arc<Mutex<Config>>,
 ) -> Result<impl Reply, warp::Rejection> {
-    let username = user.username.trim().to_string();
-    if username.is_empty() {
-        log::error!("Empty username");
-        return Err(warp::reject::custom(InvalidUserName));
-    }
+    let user: AddUser = match parse_body(&body) {
+        Ok(user) => user,
+        Err(message) => return Ok(bad_request(message)),
+    };
+    let mutations = match user.mutations() {
+        Ok(mutations) => mutations,
+        Err(message) => return Ok(bad_request(message)),
+    };
 
-    let mutations = user.mutations();
     let mut config = config.lock().await;
     for mutation in &mutations {
         log::info!("{}", mutation);
     }
-    config.apply(mutations).await?;
-    log::info!("Stored user details for: {}", username);
-    Ok(StatusCode::CREATED)
+    // 201, not ADMIN_OK: this endpoint predates the cli protocol and its callers expect it.
+    Ok(admin_reply(
+        config.apply(mutations).await.map(|()| StatusCode::CREATED),
+    ))
 }
 
 async fn auth(
