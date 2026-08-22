@@ -65,6 +65,22 @@ docker build -t rauthy:latest .
 docker-compose up
 ```
 
+### systemd
+
+`scripts/rauthy.service` is an example unit for running rauthy as a service. It keeps the auth file
+in `/var/lib/rauthy/auth.json`, and `systemctl reload rauthy` makes a running server pick up
+changes made with the CLI. See the comments at the top of the file for install steps.
+
+`scripts/rauthyctl` is a companion wrapper for editing the auth file once rauthy runs as a service:
+it invokes the CLI as the service user so the file keeps its ownership, then reloads the running
+server.
+
+```bash
+./rauthyctl user   -u alice -p hunter2
+./rauthyctl bypass -u alice -a s3cret-token
+./rauthyctl ip     -d 192.168.1.50
+```
+
 ### Installation
 
 ```bash

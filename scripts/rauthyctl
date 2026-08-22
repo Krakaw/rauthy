@@ -1,0 +1,23 @@
+#!/bin/bash
+# Wrapper for the rauthy CLI against the systemd service auth file.
+# Runs as the service user so /var/lib/rauthy/auth.json keeps its ownership,
+# then reloads the running server so the change takes effect immediately.
+#
+#   ./rauthyctl user -u alice -p hunter2
+#   ./rauthyctl bypass -u alice -a s3cret-token
+#   ./rauthyctl ip -d 192.168.1.50
+#   ./rauthyctl --help
+#
+# Must be run as root (runuser needs it). Keep in sync with rauthy.service.
+set -e
+
+AUTH_FILE=/var/lib/rauthy/auth.json
+LISTEN=127.0.0.1:3031
+
+/usr/sbin/runuser -u rauthy -- env AUTH_FILE="$AUTH_FILE" RUST_LOG="${RUST_LOG:-info}" \
+  /usr/local/bin/rauthy "$@"
+
+# --help/--version and friends do not touch the file; reloading anyway is harmless.
+if systemctl is-active --quiet rauthy; then
+  curl -fsS -o /dev/null "http://${LISTEN}/reload" && echo "reloaded rauthy"
+fi

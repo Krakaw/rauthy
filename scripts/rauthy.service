@@ -1,0 +1,72 @@
+# Example systemd unit for rauthy.
+#
+# Install:
+#   sudo install -m 0755 target/release/rauthy /usr/local/bin/rauthy
+#   sudo useradd --system --no-create-home --shell /usr/sbin/nologin rauthy
+#   sudo install -m 0644 scripts/rauthy.service /etc/systemd/system/rauthy.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now rauthy
+#
+# The auth file lives in the StateDirectory below, i.e. /var/lib/rauthy/auth.json.
+# Edit it with the CLI as the service user so the file keeps its ownership:
+#   sudo -u rauthy AUTH_FILE=/var/lib/rauthy/auth.json rauthy user -u alice -p hunter2
+#   sudo systemctl reload rauthy
+#
+# Logs:
+#   journalctl -u rauthy -f
+
+[Unit]
+Description=Rauthy auth proxy
+Documentation=https://github.com/Krakaw/rauthy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=rauthy
+Group=rauthy
+
+# /var/lib/rauthy, created and chowned by systemd on first start.
+StateDirectory=rauthy
+WorkingDirectory=/var/lib/rauthy
+
+# Settings can go here, or in /etc/rauthy/rauthy.env (KEY=VALUE, one per line);
+# rauthy also reads a .env in the working directory. See `rauthy --help`.
+Environment=LISTEN=127.0.0.1:3031
+Environment=AUTH_FILE=/var/lib/rauthy/auth.json
+Environment=RUST_LOG=info
+#Environment=BASIC_AUTH_MESSAGE=Rauthy says no!
+#Environment=INCLUDE_USER_HEADER=false
+#Environment=IGNORE_IP=false
+EnvironmentFile=-/etc/rauthy/rauthy.env
+
+ExecStart=/usr/local/bin/rauthy
+# Re-reads AUTH_FILE without dropping connections. The URL must match LISTEN above.
+ExecReload=/usr/bin/curl -fsS -o /dev/null http://127.0.0.1:3031/reload
+
+Restart=on-failure
+RestartSec=5s
+
+# Hardening. Note that `rauthy cmd` runs shell commands on every successful
+# auth — if yours need more than this allows, loosen the relevant lines.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
