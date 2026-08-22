@@ -1,16 +1,17 @@
+mod client;
 mod config;
 mod error;
 mod server;
 
 use crate::config::auth_options::Username;
 use crate::config::command::UserCommand;
+use crate::config::mutation::Mutation;
 use crate::error::RauthyError;
 use crate::server::start;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use config::Config;
 use env_logger::Env;
 use regex::Regex;
-use std::collections::HashMap;
 use std::net::IpAddr;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -28,139 +29,121 @@ async fn main() -> Result<(), RauthyError> {
     let matches = build_app();
 
     let mut config = Config::new().await?;
+
+    if let Some(mutation) = mutation_from(&matches)? {
+        return apply(&mut config, mutation).await;
+    }
+
+    start(config).await?;
+    Ok(())
+}
+
+/// Hands the change to a running server when there is one, so that the server remains the only
+/// writer of the auth file. With nothing listening there is no in-memory state to contradict, so
+/// editing the file directly is safe.
+async fn apply(config: &mut Config, mutation: Mutation) -> Result<(), RauthyError> {
+    if client::send(config.listen, config.admin_token.as_deref(), &mutation).await? {
+        log::info!("Server applied: {}", mutation);
+    } else {
+        config.apply(&mutation).await?;
+        log::info!("No server running, edited the auth file: {}", mutation);
+    }
+    Ok(())
+}
+
+/// Turns the parsed arguments into the one change they describe, or `None` to start the server.
+fn mutation_from(matches: &ArgMatches) -> Result<Option<Mutation>, RauthyError> {
+    let no_parameters = || RauthyError::Config("No parameters supplied".to_string());
+
     if let Some(matches) = matches.subcommand_matches("user") {
         let username = matches.get_one::<String>("username").unwrap().clone();
         let password = matches.get_one::<String>("password").unwrap().clone();
-        log::info!("Adding user: {}", username);
-        config
-            .auth_options
-            .remove_password_by_user(username.clone());
-        config.auth_options.add_password(username.clone(), password);
-        config.write().await?;
-        return Ok(());
+        return Ok(Some(Mutation::SetPassword {
+            username: username.into(),
+            password,
+        }));
     }
 
     if let Some(matches) = matches.subcommand_matches("domain") {
-        if matches.get_flag("clear-domains") {
-            log::info!("Clearing all domain regexes");
-            config.auth_options.clear_domain_regexes();
+        let mutation = if matches.get_flag("clear-domains") {
+            Mutation::ClearDomains
         } else if let Some(pattern) = matches.get_one::<String>("remove-domain") {
-            let domain_regex = Regex::new(pattern)?;
-            log::info!("Removing domain regex: {:?}", domain_regex);
-            config.auth_options.remove_domain_regex(&domain_regex);
+            Mutation::RemoveDomain {
+                pattern: Regex::new(pattern)?,
+            }
         } else if let Some(pattern) = matches.get_one::<String>("add-domain") {
-            let domain_regex = Regex::new(pattern)?;
-            log::info!("Adding domain regex: {:?}", domain_regex);
-            config.auth_options.add_domain_regex(domain_regex);
+            Mutation::AddDomain {
+                pattern: Regex::new(pattern)?,
+            }
         } else {
-            log::error!("No parameters supplied");
-            return Ok(());
-        }
-
-        config.write().await?;
-
-        return Ok(());
+            return Err(no_parameters());
+        };
+        return Ok(Some(mutation));
     }
 
     if let Some(matches) = matches.subcommand_matches("bypass") {
-        if matches.get_flag("clear-tokens") {
-            log::info!("Clearing tokens");
-            config.auth_options.clear_tokens();
+        let mutation = if matches.get_flag("clear-tokens") {
+            Mutation::ClearTokens
         } else if let Some(token) = matches.get_one::<String>("remove-token") {
             if token.is_empty() {
                 return Err(RauthyError::Config(
                     "--remove-token requires a non-empty token".to_string(),
                 ));
             }
-            log::info!("Removing token: {:?}", token);
-            config.auth_options.remove_token(token);
+            Mutation::RemoveToken {
+                token: token.clone(),
+            }
         } else if let Some(token) = matches.get_one::<String>("add-token").cloned() {
             // clap requires --username unless --remove-token/--clear-tokens is given.
             let username = matches.get_one::<String>("username").unwrap().clone();
-            log::info!("Adding token: {:?}", token);
-            config.auth_options.add_token(token, username.into());
+            Mutation::AddToken {
+                username: username.into(),
+                token,
+            }
         } else {
-            log::error!("No parameters supplied");
-            return Ok(());
-        }
-
-        config.write().await?;
-
-        return Ok(());
+            return Err(no_parameters());
+        };
+        return Ok(Some(mutation));
     }
 
     if let Some(matches) = matches.subcommand_matches("cmd") {
-        if matches.get_flag("clear") {
-            let username = matches
-                .get_one::<String>("username")
-                .map(|s| s.clone().into());
-            config.auth_options.remove_all_commands(username.clone());
-            log::info!(
-                "Clearing commands for {}",
-                username.unwrap_or("All Users".to_string().into())
-            );
-            config.write().await?;
-            return Ok(());
-        }
-        let username: Username = matches
+        let username: Option<Username> = matches
             .get_one::<String>("username")
-            .unwrap()
-            .clone()
-            .into();
-        let path = matches.get_one::<String>("path").cloned();
-        let command = matches.get_one::<String>("command").unwrap().clone();
-        let name = matches.get_one::<String>("name").cloned();
-
-        log::info!(
-            "Adding command for user: {} called: {:?} - `cd {:?} && {}`",
-            username,
-            name,
-            path,
-            command
-        );
-        config.auth_options.add_command(
-            &username,
-            UserCommand {
-                name,
-                path,
-                command,
+            .map(|u| u.clone().into());
+        if matches.get_flag("clear") {
+            return Ok(Some(Mutation::ClearCommands { username }));
+        }
+        // clap requires both unless --clear is given.
+        return Ok(Some(Mutation::AddCommand {
+            username: username.unwrap(),
+            command: UserCommand {
+                name: matches.get_one::<String>("name").cloned(),
+                path: matches.get_one::<String>("path").cloned(),
+                command: matches.get_one::<String>("command").unwrap().clone(),
             },
-        );
-        config.write().await?;
-        return Ok(());
+        }));
     }
 
     if let Some(matches) = matches.subcommand_matches("ip") {
-        if matches.get_flag("clear") {
-            log::info!(
-                "Clearing all {} IP addresses",
-                config.auth_options.ips.len()
-            );
-            config.auth_options.ips = HashMap::new();
-            config.write().await?;
-            return Ok(());
+        let mutation = if matches.get_flag("clear") {
+            Mutation::ClearIps
         } else if let Some(raw) = matches.get_one::<String>("add") {
-            let ip = parse_ip(raw)?;
-            let username: Option<Username> = matches
-                .get_one::<String>("username")
-                .filter(|u| !u.is_empty())
-                .map(|u| u.clone().into());
-
-            config.auth_options.add_ip_and_user(ip, username.as_ref());
-            config.write().await?;
-            log::info!("Adding ip: {} for username: {:?}", ip, username);
-            return Ok(());
+            Mutation::AddIp {
+                ip: parse_ip(raw)?,
+                username: matches
+                    .get_one::<String>("username")
+                    .filter(|u| !u.is_empty())
+                    .map(|u| u.clone().into()),
+            }
         } else if let Some(raw) = matches.get_one::<String>("delete") {
-            let ip = parse_ip(raw)?;
-            config.auth_options.remove_ip(&ip);
-            config.write().await?;
-            log::info!("Removed IP address {}", ip);
-            return Ok(());
-        }
+            Mutation::RemoveIp { ip: parse_ip(raw)? }
+        } else {
+            return Err(no_parameters());
+        };
+        return Ok(Some(mutation));
     }
 
-    start(config).await?;
-    Ok(())
+    Ok(None)
 }
 
 fn build_app() -> ArgMatches {
@@ -171,25 +154,40 @@ fn build_app() -> ArgMatches {
         .long_about(
             "An auth proxy service, designed to sit behind nginx `auth_request` or similar.\n\
              \n\
-             Run with no subcommand to start the server. The subcommands edit the auth file \
-             ($AUTH_FILE) in place and exit; a running server picks up the changes on GET /reload.",
+             Run with no subcommand to start the server. Each subcommand makes one change and \
+             exits. If a server is listening on $LISTEN the change is handed to it, so it takes \
+             effect immediately and the server writes the auth file; only when nothing is \
+             listening does the cli edit $AUTH_FILE itself. That way the running server is always \
+             the sole writer of the file and can never be out of step with it.",
         )
         .after_help("Run `rauthy --help` for environment variables, endpoints and examples.")
         .after_long_help(
             "ENVIRONMENT (read from the environment or a .env file):\n  \
-               LISTEN              Address to bind [default: 127.0.0.1:3031]\n  \
-               AUTH_FILE           JSON file storing users/tokens/IPs/domains. Without it, \
-                                   nothing is persisted and subcommands are no-ops\n  \
+               LISTEN              Address to bind, and the address the subcommands send \
+                                   changes to [default: 127.0.0.1:3031]\n  \
+               AUTH_FILE           JSON file storing users/tokens/IPs/domains. Without it \
+                                   nothing is persisted, so changes last only until the \
+                                   server stops\n  \
                BASIC_AUTH_MESSAGE  WWW-Authenticate realm message [default: \"Rauthy says no!\"]\n  \
                INCLUDE_USER_HEADER Return the matched username as X-Rauthy-User [default: false]\n  \
                IGNORE_IP           Never auto-authorize by client IP [default: false]\n  \
+               ADMIN_TOKEN         Secret required by the admin endpoints, sent as the \
+                                   x-rauthy-admin header. Unset, they answer loopback \
+                                   clients only\n  \
                RUST_LOG            Log level: error|warn|info|debug|trace [default: info]\n\
              \n\
              ENDPOINTS:\n  \
                GET /status         Health check, always 200\n  \
-               GET /reload         Re-read AUTH_FILE from disk\n  \
-               POST /user          Add a user as JSON: {username, password?, token?, command?}\n  \
+               GET /reload         Re-read AUTH_FILE from disk, for hand-edits (admin)\n  \
+               POST /mutate        Apply one change from the cli; 204 on success (admin)\n  \
+               POST /user          Add a user as JSON: {username, password?, token?, \
+                                   command?} (admin)\n  \
                GET /*              Everything else is an auth check: 200 if authorized, else 401\n\
+             \n\
+             The endpoints marked (admin) need ADMIN_TOKEN when it is set, and answer only \
+             loopback clients when it is not. A caller that fails that check falls through to an \
+             ordinary auth check, so a visitor who asks a proxy in front of rauthy for /reload \
+             gets an auth decision rather than a reload.\n\
              \n\
              Auth responses always carry X-Rauthy-Authenticated (True/False); a 200 also carries \
              X-Rauthy-Auth-Type naming which rule matched.\n\

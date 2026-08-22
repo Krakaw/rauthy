@@ -1,19 +1,21 @@
+use crate::client;
 use crate::config::Config;
 use crate::config::auth_options::Username;
 use crate::config::command::UserCommand;
+use crate::config::mutation::Mutation;
 use crate::error::RauthyError;
 use crate::server::AuthenticationType::{
     BasicAuth, BypassTokenHeader, BypassTokenPath, BypassTokenQuery, ClientIp, Unauthenticated,
 };
 use serde::Deserialize;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use warp::filters::path::Tail;
 use warp::http::response::Builder;
 use warp::http::{HeaderMap, HeaderValue, StatusCode};
-use warp::{Filter, Reply};
+use warp::{Filter, Rejection, Reply};
 
 #[derive(Deserialize)]
 pub struct AddUser {
@@ -39,9 +41,58 @@ enum AuthenticationType {
     DomainRegex,
 }
 
+pub const ADMIN_HEADER: &str = "x-rauthy-admin";
+
+/// Comparison that does not return early, so a wrong token cannot be discovered a byte at a time.
+fn secret_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Guards the endpoints that change state: /reload, /mutate and POST /user.
+///
+/// With an `ADMIN_TOKEN` configured a caller must present it in the `x-rauthy-admin` header.
+/// Without one, only clients on the loopback interface may use them.
+///
+/// A caller that fails the guard is *rejected* rather than refused outright, so the request falls
+/// through to the ordinary auth route below. That matters behind a reverse proxy: nginx forwards
+/// the original request uri, so a visitor asking for `https://yoursite/reload` arrives here on
+/// that path. Rejecting means they get a normal auth decision instead of reaching the endpoint.
+fn admin_guard(
+    admin_token: Option<String>,
+) -> impl Filter<Extract = (), Error = Rejection> + Clone {
+    warp::header::optional::<String>(ADMIN_HEADER)
+        .and(warp::addr::remote())
+        .and_then(move |supplied: Option<String>, peer: Option<SocketAddr>| {
+            let admin_token = admin_token.clone();
+            async move {
+                let allowed = match &admin_token {
+                    Some(token) => supplied.is_some_and(|s| secret_eq(&s, token)),
+                    None => peer.is_some_and(|peer| peer.ip().is_loopback()),
+                };
+                if allowed {
+                    Ok(())
+                } else {
+                    log::debug!("Refusing an admin request from {:?}", peer);
+                    Err(warp::reject::not_found())
+                }
+            }
+        })
+        .untuple_one()
+}
+
 pub async fn start(config: Config) -> Result<(), RauthyError> {
     let listen = config.listen;
     log::info!("Starting Rauthy on: {:?}", listen);
+    let admin_token = config.admin_token.clone();
+    if admin_token.is_none() {
+        log::warn!(
+            "ADMIN_TOKEN is not set, so /reload, /mutate and POST /user answer any client on the \
+             loopback interface - which includes a reverse proxy forwarding those paths from the \
+             internet. Set ADMIN_TOKEN to require the {} header instead.",
+            ADMIN_HEADER
+        );
+    }
     let config = Arc::new(Mutex::new(config));
     let config = warp::any().map(move || Arc::clone(&config));
 
@@ -69,10 +120,18 @@ pub async fn start(config: Config) -> Result<(), RauthyError> {
 
     let status_route = warp::path("status").map(|| StatusCode::OK);
     let reload_route = warp::path("reload")
+        .and(admin_guard(admin_token.clone()))
         .and(config.clone())
         .and_then(reload_config);
+    let mutate_route = warp::path(client::MUTATE_PATH)
+        .and(warp::post())
+        .and(admin_guard(admin_token.clone()))
+        .and(warp::body::json())
+        .and(config.clone())
+        .and_then(mutate);
     let user_route = warp::path("user")
         .and(warp::post())
+        .and(admin_guard(admin_token))
         .and(warp::body::json())
         .and(config.clone())
         .and_then(add_user);
@@ -85,7 +144,11 @@ pub async fn start(config: Config) -> Result<(), RauthyError> {
         .and(warp::path::tail().map(|s: Tail| s.as_str().to_string()))
         .and(warp::header::optional::<String>("host"))
         .and_then(auth);
-    let routes = user_route.or(reload_route).or(status_route).or(auth_route);
+    let routes = user_route
+        .or(mutate_route)
+        .or(reload_route)
+        .or(status_route)
+        .or(auth_route);
 
     warp::serve(routes).run(listen).await;
     Ok(())
@@ -97,6 +160,20 @@ pub async fn reload_config(config: Arc<Mutex<Config>>) -> Result<impl Reply, war
     let mut config = config.lock().await;
     config.auth_options = new_conf.auth_options;
     Ok(StatusCode::OK)
+}
+
+/// Applies a change sent by the cli. While the server is running it is the only writer of the
+/// auth file, so the cli hands its edits here rather than editing the file underneath us.
+pub async fn mutate(
+    mutation: Mutation,
+    config: Arc<Mutex<Config>>,
+) -> Result<impl Reply, warp::Rejection> {
+    let mut config = config.lock().await;
+    config.apply(&mutation).await?;
+    log::info!("Applied change from the cli: {}", mutation);
+    // 204, never 200: the catch-all auth route below answers any method on any path, so the cli
+    // needs a status it could not possibly have gotten from an auth check.
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Debug)]
@@ -114,30 +191,29 @@ pub async fn add_user(
         log::error!("Empty username");
         return Err(warp::reject::custom(InvalidUserName));
     }
-    if let Some(password) = user
-        .password
-        .map(|p| p.to_string())
-        .filter(|p| !p.is_empty())
-    {
-        config
-            .auth_options
-            .remove_password_by_user(username.clone());
-        config.auth_options.add_password(username.clone(), password);
-        log::info!("Added Basic auth for user: {}", username);
+    let mut mutations = Vec::new();
+    if let Some(password) = user.password.filter(|p| !p.is_empty()) {
+        mutations.push(Mutation::SetPassword {
+            username: username.clone().into(),
+            password,
+        });
     }
-
-    if let Some(token_string) = user.token.map(|t| t.to_string()).filter(|t| !t.is_empty()) {
-        config.auth_options.remove_token(&token_string);
-        config
-            .auth_options
-            .add_token(token_string, username.clone().into());
-        log::info!("Added Bypass token auth for user: {}", username);
+    if let Some(token) = user.token.filter(|t| !t.is_empty()) {
+        mutations.push(Mutation::AddToken {
+            username: username.clone().into(),
+            token,
+        });
     }
-
     if let Some(command) = user.command {
-        config
-            .auth_options
-            .add_command(&username.clone().into(), command);
+        mutations.push(Mutation::AddCommand {
+            username: username.clone().into(),
+            command,
+        });
+    }
+
+    for mutation in &mutations {
+        mutation.apply(&mut config.auth_options);
+        log::info!("{}", mutation);
     }
     config.write().await?;
     log::info!("Stored user details for: {}", username);
@@ -297,4 +373,19 @@ async fn auth(
     };
 
     Ok(result.body(String::new()).unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secrets_compare_by_value_only() {
+        assert!(secret_eq("s3cret", "s3cret"));
+        assert!(!secret_eq("s3cret", "s3crey"));
+        assert!(!secret_eq("s3cret", "s3cre"));
+        assert!(!secret_eq("s3cret", "s3crett"));
+        assert!(!secret_eq("s3cret", ""));
+        assert!(secret_eq("", ""));
+    }
 }

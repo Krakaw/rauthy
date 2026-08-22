@@ -1,7 +1,9 @@
 pub mod auth_options;
 pub mod command;
+pub mod mutation;
 
 use crate::config::auth_options::AuthOptions;
+use crate::config::mutation::Mutation;
 use crate::error::RauthyError;
 use std::net::SocketAddr;
 
@@ -11,6 +13,9 @@ pub struct Config {
     pub message: String,
     pub auth_file: Option<String>,
     pub auth_options: AuthOptions,
+    /// Shared secret required by the admin endpoints. Without one they answer only clients on
+    /// the loopback interface.
+    pub admin_token: Option<String>,
     pub include_user_header: bool,
     pub ignore_ip: bool,
 }
@@ -24,6 +29,9 @@ impl Config {
         })?;
         let message = dotenvy::var("BASIC_AUTH_MESSAGE").unwrap_or("Rauthy says no!".to_string());
         let auth_file = dotenvy::var("AUTH_FILE").ok();
+        // An empty value is treated as unset, so that ADMIN_TOKEN= cannot become an empty secret
+        // that any client can present.
+        let admin_token = dotenvy::var("ADMIN_TOKEN").ok().filter(|t| !t.is_empty());
         let include_user_header = dotenvy::var("INCLUDE_USER_HEADER")
             .ok()
             .map(|b| b.parse().unwrap_or(false))
@@ -39,6 +47,7 @@ impl Config {
             message,
             auth_file,
             auth_options,
+            admin_token,
             include_user_header,
             ignore_ip,
         })
@@ -51,6 +60,13 @@ impl Config {
         } else {
             Ok(AuthOptions::default())
         }
+    }
+
+    /// Applies `mutation` and persists the result. The single place an edit reaches the auth
+    /// file, whether it arrived over HTTP or from the CLI editing the file directly.
+    pub async fn apply(&mut self, mutation: &Mutation) -> Result<(), RauthyError> {
+        mutation.apply(&mut self.auth_options);
+        self.write().await
     }
 
     pub async fn write(&self) -> Result<(), RauthyError> {
