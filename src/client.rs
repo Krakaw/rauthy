@@ -105,21 +105,26 @@ async fn exchange(
         .await
         .map_err(|e| RauthyError::Client(e.to_string()))?;
     let status = response.status();
-    // Only ever shown in an error message, and whatever is on the port may not be rauthy — keep
-    // enough to identify it without pasting a whole html error page at the user.
     let body = response
         .into_body()
         .collect()
         .await
-        .map(|b| {
-            let body = String::from_utf8_lossy(&b.to_bytes()).trim().to_string();
-            match body.char_indices().nth(200) {
-                Some((cut, _)) => format!("{}...", &body[..cut]),
-                None => body,
-            }
-        })
+        .map(|b| snippet(&b.to_bytes()))
         .unwrap_or_default();
     Ok((status, body))
+}
+
+/// As much of a response body as is worth quoting back at the user.
+///
+/// Only ever reaches an error message, and whatever answered on that port may not be rauthy at
+/// all, so this is untrusted text: cut it at a character boundary rather than pasting a whole
+/// html error page into the terminal.
+fn snippet(bytes: &[u8]) -> String {
+    let body = String::from_utf8_lossy(bytes).trim().to_string();
+    match body.char_indices().nth(200) {
+        Some((cut, _)) => format!("{}...", &body[..cut]),
+        None => body,
+    }
 }
 
 fn interpret(addr: SocketAddr, status: StatusCode, body: String) -> Result<Delivery, RauthyError> {
@@ -153,6 +158,21 @@ fn interpret(addr: SocketAddr, status: StatusCode, body: String) -> Result<Deliv
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snippets_are_cut_at_a_character_boundary() {
+        assert_eq!(snippet(b"  hi  "), "hi");
+        assert_eq!(snippet(b""), "");
+
+        let long = "e".repeat(500);
+        assert_eq!(snippet(long.as_bytes()).chars().count(), 203);
+
+        // multi-byte, so a naive byte slice at 200 would panic
+        let wide = "\u{00e9}".repeat(500);
+        let cut = snippet(wide.as_bytes());
+        assert!(cut.ends_with("..."));
+        assert_eq!(cut.chars().count(), 203);
+    }
 
     #[test]
     fn unspecified_bind_addresses_are_dialled_over_loopback() {

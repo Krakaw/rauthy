@@ -54,25 +54,23 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub fn apply(&self, options: &mut AuthOptions) {
+    /// Applies the change, consuming it. Taking `self` is what lets the arms hand their values
+    /// straight to `AuthOptions` instead of cloning what the caller was about to drop.
+    pub fn apply(self, options: &mut AuthOptions) {
         match self {
             Mutation::SetPassword { username, password } => {
-                options.set_password(username, password)
+                options.set_password(&username, &password)
             }
-            Mutation::AddToken { username, token } => {
-                options.add_token(token.clone(), username.clone())
-            }
-            Mutation::RemoveToken { token } => options.remove_token(token),
+            Mutation::AddToken { username, token } => options.add_token(token, username),
+            Mutation::RemoveToken { token } => options.remove_token(&token),
             Mutation::ClearTokens => options.clear_tokens(),
-            Mutation::AddDomain { pattern } => options.add_domain_regex(pattern.clone()),
-            Mutation::RemoveDomain { pattern } => options.remove_domain_regex(pattern),
+            Mutation::AddDomain { pattern } => options.add_domain_regex(pattern),
+            Mutation::RemoveDomain { pattern } => options.remove_domain_regex(&pattern),
             Mutation::ClearDomains => options.clear_domain_regexes(),
-            Mutation::AddCommand { username, command } => {
-                options.add_command(username, command.clone())
-            }
-            Mutation::ClearCommands { username } => options.remove_all_commands(username.clone()),
-            Mutation::AddIp { ip, username } => options.add_ip_and_user(*ip, username.as_ref()),
-            Mutation::RemoveIp { ip } => options.remove_ip(ip),
+            Mutation::AddCommand { username, command } => options.add_command(&username, command),
+            Mutation::ClearCommands { username } => options.remove_all_commands(username),
+            Mutation::AddIp { ip, username } => options.add_ip_and_user(ip, username.as_ref()),
+            Mutation::RemoveIp { ip } => options.remove_ip(&ip),
             Mutation::ClearIps => options.clear_ips(),
         }
     }
@@ -154,7 +152,7 @@ mod tests {
         ];
 
         for mutation in &mutations {
-            mutation.apply(&mut direct);
+            mutation.clone().apply(&mut direct);
             roundtrip(mutation).apply(&mut over_the_wire);
         }
 
