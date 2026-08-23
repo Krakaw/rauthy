@@ -5,7 +5,6 @@ use std::fmt::{Display, Formatter, Result};
 pub enum RauthyError {
     Command(String),
     Config(String),
-    Regex(String),
     Client(String),
 }
 
@@ -16,7 +15,6 @@ impl Display for RauthyError {
         match self {
             RauthyError::Command(s) => write!(f, "Command Execution Error: {}", s),
             RauthyError::Config(s) => write!(f, "Config Error: {}", s),
-            RauthyError::Regex(s) => write!(f, "Regex Error: {}", s),
             RauthyError::Client(s) => write!(f, "Client Error: {}", s),
         }
     }
@@ -34,11 +32,6 @@ impl From<serde_json::Error> for RauthyError {
     }
 }
 
-impl From<regex::Error> for RauthyError {
-    fn from(e: regex::Error) -> Self {
-        Self::Regex(e.to_string())
-    }
-}
 // warp provides a blanket `impl<T: Reject> From<T> for Rejection`, so `?` on a RauthyError
 // inside a handler already converts.
 impl warp::reject::Reject for RauthyError {}

@@ -7,8 +7,7 @@ use crate::config::mutation::Mutation;
 use crate::error::RauthyError;
 use crate::protocol::{ADMIN_HEADER, ADMIN_OK, MUTATE_PATH};
 use crate::server::AuthenticationType::{
-    BasicAuth, BypassTokenHeader, BypassTokenPath, BypassTokenQuery, ClientIp, DomainRegex,
-    Unauthenticated,
+    BasicAuth, BypassTokenHeader, BypassTokenPath, BypassTokenQuery, ClientIp, Unauthenticated,
 };
 use crate::server::throttle::Throttle;
 use bytes::Bytes;
@@ -149,7 +148,6 @@ enum AuthenticationType {
     BypassTokenPath,
     ClientIp,
     Unauthenticated,
-    DomainRegex,
 }
 
 impl AuthenticationType {
@@ -163,7 +161,6 @@ impl AuthenticationType {
             BypassTokenPath => "BypassTokenPath",
             ClientIp => "ClientIp",
             Unauthenticated => "Unauthenticated",
-            DomainRegex => "DomainRegex",
         }
     }
 }
@@ -519,15 +516,6 @@ async fn auth(
 
     let mut logged_in_user: Option<Username> = None;
     let mut authorized = Unauthenticated;
-
-    if authorized == Unauthenticated
-        && let Some(host) = host
-        && !config.auth_options.domains.is_empty()
-        && config.auth_options.domains.iter().any(|r| r.is_match(host))
-    {
-        log::debug!("Domain matches bypass regex, authorizing");
-        authorized = DomainRegex;
-    }
 
     if authorized == Unauthenticated
         && !config.ignore_ip

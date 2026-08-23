@@ -27,8 +27,6 @@ There are multiple ways to authenticate against Rauthy
 
 ##### Path parameter /path/parameters/TOKEN
 
-##### Domain matching bypass
-
 ```bash
 curl https://raw.githubusercontent.com/Krakaw/rauthy/main/.env.sample -o .env
 # Add a username and password
@@ -77,6 +75,10 @@ without it is treated as an ordinary auth check. Without `ADMIN_TOKEN` they acce
 the loopback interface, which includes the proxy — so registering a command (`rauthy cmd`, or the
 `command` field of `POST /user`) against a running server requires `ADMIN_TOKEN` regardless, since
 a command runs a process.
+
+Domain matching was removed in favour of nothing: it authorized a request whose `Host` header
+matched a regex, and `Host` is written by the client, so `Host: example.com` was enough to get
+in. If you want a vhost to be public, give it a `location` with no `auth_request`.
 
 An address that offers ten credentials that don't work inside a minute stops having its
 credentials checked for a minute. Requests carrying no credentials aren't counted, so a browser's

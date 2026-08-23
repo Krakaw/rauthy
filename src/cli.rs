@@ -3,7 +3,6 @@ use crate::config::command::UserCommand;
 use crate::config::mutation::Mutation;
 use clap::builder::NonEmptyStringValueParser;
 use clap::{Arg, ArgAction, ArgGroup, ArgMatches, Command, value_parser};
-use regex::Regex;
 use std::net::IpAddr;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -17,7 +16,6 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub fn mutation_from(matches: &ArgMatches) -> Option<Mutation> {
     match matches.subcommand() {
         Some(("user", matches)) => Some(user_mutation(matches)),
-        Some(("domain", matches)) => Some(domain_mutation(matches)),
         Some(("bypass", matches)) => Some(bypass_mutation(matches)),
         Some(("cmd", matches)) => Some(cmd_mutation(matches)),
         Some(("ip", matches)) => Some(ip_mutation(matches)),
@@ -34,21 +32,6 @@ fn user_mutation(matches: &ArgMatches) -> Mutation {
             .clone()
             .into(),
         password: matches.get_one::<String>("password").unwrap().clone(),
-    }
-}
-
-fn domain_mutation(matches: &ArgMatches) -> Mutation {
-    if matches.get_flag("clear-domains") {
-        Mutation::ClearDomains
-    } else if let Some(pattern) = matches.get_one::<Regex>("remove-domain") {
-        Mutation::RemoveDomain {
-            pattern: pattern.clone(),
-        }
-    } else {
-        // The "action" group requires exactly one of the three.
-        Mutation::AddDomain {
-            pattern: matches.get_one::<Regex>("add-domain").unwrap().clone(),
-        }
     }
 }
 
@@ -187,12 +170,11 @@ pub fn command() -> Command {
              ordinary path.\n\
              \n\
              AUTHORIZATION (first match wins):\n  \
-               1. Host header matches a domain regex (see `domain`)\n  \
-               2. Client IP is on the allow list (see `ip`), unless IGNORE_IP=true\n  \
-               3. Basic auth via the Authorization header (see `user`)\n  \
-               4. Bypass token as ?token=<token> (see `bypass`)\n  \
-               5. Bypass token in the x-bypass-token header\n  \
-               6. Bypass token as the last path segment, e.g. /foo/bar/<token>\n\
+               1. Client IP is on the allow list (see `ip`), unless IGNORE_IP=true\n  \
+               2. Basic auth via the Authorization header (see `user`)\n  \
+               3. Bypass token as ?token=<token> (see `bypass`)\n  \
+               4. Bypass token in the x-bypass-token header\n  \
+               5. Bypass token as the last path segment, e.g. /foo/bar/<token>\n\
              \n\
              The client IP is the address the request arrives from, unless that address is in \
              TRUSTED_PROXIES - then it is taken from X-Forwarded-For, reading from the right, \
@@ -230,46 +212,6 @@ pub fn command() -> Command {
                         .short('p')
                         .required(true)
                         .help("Adds a password for basic auth"),
-                ),
-        )
-        .subcommand(
-            Command::new("domain")
-                .about("Add a domain regex to bypass auth")
-                .long_about(
-                    "Manage regexes matched against the request's Host header. A match authorizes \
-                     the request outright, with no user attached — so no commands run and no IP is \
-                     added to the allow list. The pattern is unanchored: `example.com` also matches \
-                     `evil-example.com.attacker.net`. Anchor it (`^example\\.com$`) unless you mean \
-                     otherwise.",
-                )
-                .after_help(
-                    "Examples:\n  \
-                       rauthy domain -a '^(.*\\.)?example\\.com$'\n  \
-                       rauthy domain -r '^(.*\\.)?example\\.com$'\n  \
-                       rauthy domain -c",
-                )
-                .group(
-                    ArgGroup::new("action")
-                        .args(["remove-domain", "add-domain", "clear-domains"])
-                        .required(true),
-                )
-                .arg(
-                    Arg::new("remove-domain")
-                        .short('r')
-                        .value_parser(value_parser!(Regex))
-                        .help("Remove a domain regex that bypasses auth"),
-                )
-                .arg(
-                    Arg::new("add-domain")
-                        .short('a')
-                        .value_parser(value_parser!(Regex))
-                        .help("Adds a domain regex to bypass auth"),
-                )
-                .arg(
-                    Arg::new("clear-domains")
-                        .short('c')
-                        .action(ArgAction::SetTrue)
-                        .help("Removes all domain regex bypasses"),
                 ),
         )
         .subcommand(
@@ -456,15 +398,6 @@ mod tests {
             ),
             (vec!["rauthy", "bypass", "-c"], "clear all bypass tokens"),
             (
-                vec!["rauthy", "domain", "-a", "example"],
-                "add domain regex \"example\"",
-            ),
-            (
-                vec!["rauthy", "domain", "-r", "example"],
-                "remove domain regex \"example\"",
-            ),
-            (vec!["rauthy", "domain", "-c"], "clear all domain regexes"),
-            (
                 vec!["rauthy", "cmd", "-u", "alice", "-c", "echo"],
                 "add command for alice: `cd . && echo`",
             ),
@@ -498,13 +431,10 @@ mod tests {
     #[test]
     fn the_spec_refuses_what_the_builders_assume() {
         // exactly one action per subcommand
-        assert!(rejected(&["rauthy", "domain"]));
         assert!(rejected(&["rauthy", "bypass", "-u", "alice"]));
         assert!(rejected(&["rauthy", "ip"]));
-        assert!(rejected(&["rauthy", "domain", "-a", "a.com", "-c"]));
         // values are parsed and validated by the spec
         assert!(rejected(&["rauthy", "ip", "-a", "not-an-ip"]));
-        assert!(rejected(&["rauthy", "domain", "-a", "(unclosed"]));
         assert!(rejected(&["rauthy", "bypass", "-r", ""]));
         assert!(rejected(&["rauthy", "bypass", "-u", "alice", "-a", ""]));
         // a username the server could not echo back as X-Rauthy-User

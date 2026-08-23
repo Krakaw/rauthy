@@ -1,7 +1,6 @@
 use crate::config::command::UserCommand;
 use base64::{Engine, engine::general_purpose::URL_SAFE};
 use hyper::header::HeaderValue;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::Formatter;
@@ -47,8 +46,6 @@ pub struct AuthOptions {
     pub passwords: HashMap<String, Username>,
     pub commands: HashMap<Username, Vec<UserCommand>>,
     pub tokens: HashMap<String, Username>,
-    #[serde(with = "serde_regex")]
-    pub domains: Vec<Regex>, // Regex matches for domains
 }
 
 impl AuthOptions {
@@ -130,20 +127,6 @@ impl AuthOptions {
     pub fn clear_ips(&mut self) {
         self.ips.clear();
     }
-
-    pub fn add_domain_regex(&mut self, regex: Regex) {
-        self.remove_domain_regex(&regex);
-        self.domains.push(regex);
-    }
-
-    pub fn remove_domain_regex(&mut self, regex: &Regex) {
-        let regex_str = regex.as_str();
-        self.domains.retain(|e| !e.as_str().eq(regex_str));
-    }
-
-    pub fn clear_domain_regexes(&mut self) {
-        self.domains.clear();
-    }
 }
 
 #[cfg(test)]
@@ -211,20 +194,5 @@ mod tests {
         assert!(!Username::is_sendable("ev\ril"));
         assert!(!Username::is_sendable("ev\0il"));
         assert!(!Username::is_sendable("ev\u{7f}il"));
-    }
-
-    #[test]
-    fn removes_only_the_matching_domain_regex() {
-        let mut opts = AuthOptions::default();
-        opts.add_domain_regex(Regex::new("a.com").unwrap());
-        opts.add_domain_regex(Regex::new("b.com").unwrap());
-        opts.add_domain_regex(Regex::new("a.com").unwrap()); // add replaces, no dupes
-
-        assert_eq!(opts.domains.len(), 2);
-        opts.remove_domain_regex(&Regex::new("a.com").unwrap());
-        assert_eq!(
-            opts.domains.iter().map(|r| r.as_str()).collect::<Vec<_>>(),
-            vec!["b.com"]
-        );
     }
 }

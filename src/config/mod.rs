@@ -205,12 +205,38 @@ fn flag(name: &str) -> Result<bool, RauthyError> {
     }
 }
 
+/// Says so when the file still carries domain bypasses, which rauthy no longer honours.
+///
+/// Unknown fields are ignored by serde and dropped by the next write, so without this the
+/// removal is silent - and it is a removal of an authorization rule. Nobody is let in who was
+/// not before, but somebody who was getting through on a matching Host header now has to present
+/// a credential, and the operator should hear that from rauthy rather than from a user.
+fn warn_about_domains(path: &str, contents: &str) {
+    let count = serde_json::from_str::<serde_json::Value>(contents)
+        .ok()
+        .and_then(|json| json.get("domains")?.as_array().map(Vec::len))
+        .unwrap_or(0);
+    if count > 0 {
+        log::warn!(
+            "{} still lists {} domain bypass regex(es). Domain matching has been removed - it \
+             tested the Host header, which the client writes, so anyone could claim any domain. \
+             Those hosts now need a real credential. The entries are ignored and the next write \
+             drops them.",
+            path,
+            count
+        );
+    }
+}
+
 /// Reads and parses the auth file. `Ok(None)` means it does not exist yet.
 async fn read_auth_file(path: &str) -> Result<Option<AuthOptions>, RauthyError> {
     match tokio::fs::read_to_string(path).await {
-        Ok(contents) => Ok(Some(AuthOptions::from_json(&contents).map_err(|e| {
-            RauthyError::Config(format!("{} is not valid json: {}", path, e))
-        })?)),
+        Ok(contents) => {
+            warn_about_domains(path, &contents);
+            Ok(Some(AuthOptions::from_json(&contents).map_err(|e| {
+                RauthyError::Config(format!("{} is not valid json: {}", path, e))
+            })?))
+        }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(RauthyError::Config(format!(
             "Error reading {}: {}",

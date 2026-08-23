@@ -1,6 +1,5 @@
 use crate::config::auth_options::{AuthOptions, Username};
 use crate::config::command::UserCommand;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::fmt::Formatter;
 use std::net::IpAddr;
@@ -26,15 +25,6 @@ pub enum Mutation {
         token: String,
     },
     ClearTokens,
-    AddDomain {
-        #[serde(with = "serde_regex")]
-        pattern: Regex,
-    },
-    RemoveDomain {
-        #[serde(with = "serde_regex")]
-        pattern: Regex,
-    },
-    ClearDomains,
     AddCommand {
         username: Username,
         command: UserCommand,
@@ -64,9 +54,6 @@ impl Mutation {
             Mutation::AddToken { username, token } => options.add_token(token, username),
             Mutation::RemoveToken { token } => options.remove_token(&token),
             Mutation::ClearTokens => options.clear_tokens(),
-            Mutation::AddDomain { pattern } => options.add_domain_regex(pattern),
-            Mutation::RemoveDomain { pattern } => options.remove_domain_regex(&pattern),
-            Mutation::ClearDomains => options.clear_domain_regexes(),
             Mutation::AddCommand { username, command } => options.add_command(&username, command),
             Mutation::ClearCommands { username } => options.remove_all_commands(username),
             // Whether it changed anything is only of interest to the auth path, which uses it
@@ -90,11 +77,6 @@ impl std::fmt::Display for Mutation {
             Mutation::AddToken { username, .. } => write!(f, "add a bypass token for {}", username),
             Mutation::RemoveToken { .. } => write!(f, "remove a bypass token"),
             Mutation::ClearTokens => write!(f, "clear all bypass tokens"),
-            Mutation::AddDomain { pattern } => write!(f, "add domain regex {:?}", pattern.as_str()),
-            Mutation::RemoveDomain { pattern } => {
-                write!(f, "remove domain regex {:?}", pattern.as_str())
-            }
-            Mutation::ClearDomains => write!(f, "clear all domain regexes"),
             Mutation::AddCommand { username, command } => {
                 write!(f, "add command for {}: `{}`", username, command)
             }
@@ -138,9 +120,6 @@ mod tests {
             Mutation::AddToken {
                 username: "alice".into(),
                 token: "s3cret".to_string(),
-            },
-            Mutation::AddDomain {
-                pattern: Regex::new(r"^example\.com$").unwrap(),
             },
             Mutation::AddIp {
                 ip: "10.0.0.1".parse().unwrap(),

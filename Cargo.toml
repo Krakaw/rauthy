@@ -28,8 +28,6 @@ serde = { version = "1", features = ["derive"] }
 env_logger = "0.11"
 log = "0.4"
 clap = "4"
-regex = "1"
-serde_regex = "1"
 # Lets TRUSTED_PROXIES name a whole network, which is what a docker bridge or a private subnet is.
 ipnet = "2"
 
