@@ -438,11 +438,11 @@ mod tests {
             ),
             (
                 vec!["rauthy", "bypass", "-u", "alice", "-a", "tok"],
-                "add bypass token \"tok\" for alice",
+                "add a bypass token for alice", // never the token: this is logged at info
             ),
             (
                 vec!["rauthy", "bypass", "-r", "tok"],
-                "remove bypass token \"tok\"",
+                "remove a bypass token",
             ),
             (vec!["rauthy", "bypass", "-c"], "clear all bypass tokens"),
             (

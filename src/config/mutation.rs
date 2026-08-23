@@ -80,10 +80,11 @@ impl std::fmt::Display for Mutation {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Mutation::SetPassword { username, .. } => write!(f, "set password for {}", username),
-            Mutation::AddToken { username, token } => {
-                write!(f, "add bypass token {:?} for {}", token, username)
-            }
-            Mutation::RemoveToken { token } => write!(f, "remove bypass token {:?}", token),
+            // Not the token itself: this is logged at info by both the cli and the server, and
+            // a bypass token is used verbatim, so printing it puts a working credential in the
+            // log. The operator just typed it; they know which one it was.
+            Mutation::AddToken { username, .. } => write!(f, "add a bypass token for {}", username),
+            Mutation::RemoveToken { .. } => write!(f, "remove a bypass token"),
             Mutation::ClearTokens => write!(f, "clear all bypass tokens"),
             Mutation::AddDomain { pattern } => write!(f, "add domain regex {:?}", pattern.as_str()),
             Mutation::RemoveDomain { pattern } => {

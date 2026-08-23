@@ -10,6 +10,9 @@ use crate::error::RauthyError;
 use hyper::header::HeaderValue;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use tokio::io::AsyncWriteExt;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -156,7 +159,7 @@ impl Config {
         // write interrupted half way through would otherwise leave the only record of every
         // credential in the file truncated and unparseable.
         let temp = format!("{}.tmp", auth_file);
-        tokio::fs::write(&temp, json)
+        write_private(&temp, &json)
             .await
             .map_err(|e| RauthyError::Config(format!("Error writing to {}: {}", temp, e)))?;
         tokio::fs::rename(&temp, auth_file)
@@ -165,6 +168,33 @@ impl Config {
         log::debug!("Successfully wrote {}", auth_file);
         Ok(())
     }
+}
+
+/// Writes a file only its owner can read.
+///
+/// The auth file holds every bypass token verbatim and every password in a form that decodes
+/// back to the password, so it is as good as the credentials themselves. The default mode would
+/// be whatever the umask allows, which is usually world readable - and this is the copy that
+/// lives on disk between restarts.
+///
+/// Not `fs::write`, because the mode has to be set as the file is *created*: setting it after
+/// the contents are written leaves a moment where the whole file is readable.
+async fn write_private(path: &str, contents: &str) -> std::io::Result<()> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+
+    let mut file = options.open(path).await?;
+    // A temp file left behind by an older rauthy, or by a crash, already exists - and `mode`
+    // above applies only to a file this call creates.
+    #[cfg(unix)]
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .await?;
+
+    file.write_all(contents.as_bytes()).await?;
+    // The rename that follows is atomic, but only with respect to contents already on the disk.
+    file.sync_all().await
 }
 
 /// Reads and parses the auth file. `Ok(None)` means it does not exist yet.

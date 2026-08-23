@@ -109,6 +109,19 @@ fn secret_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// All that may be said in a log about something a caller offered as a credential.
+///
+/// A bypass token is used verbatim and never expires, and a basic auth header decodes straight
+/// back to the password, so either one in a log file is the credential itself - sitting in
+/// journald, in a shipped log, in a paste of a debug session. Whether one was offered is what
+/// makes the log useful; which one it was is what makes it dangerous.
+fn offered(secret: &Option<String>) -> &'static str {
+    match secret {
+        Some(_) => "offered",
+        None => "none",
+    }
+}
+
 /// A header value carrying `raw`, or `None` when no header could.
 ///
 /// The values that reach here are not rauthy's to choose - a username comes from the auth file,
@@ -332,13 +345,14 @@ async fn auth(
     host: Option<String>,
 ) -> Result<impl Reply, warp::Rejection> {
     log::debug!(
-        "Auth request from {:?} with auth {:?} and query token {:?} header token {:?} path token {:?} from host {:?}",
-        client_ip.clone(),
-        auth_header.clone(),
-        bypass_token_query.clone(),
-        bypass_token_header.clone(),
-        bypass_token_path.clone(),
-        host.clone()
+        "Auth request from {:?} for host {:?}: authorization {}, query token {}, header token {}, \
+         path token {}",
+        client_ip,
+        host,
+        offered(&auth_header),
+        offered(&bypass_token_query),
+        offered(&bypass_token_header),
+        offered(&Some(bypass_token_path.clone()).filter(|p| !p.trim().is_empty())),
     );
 
     let mut config = config.lock().await;

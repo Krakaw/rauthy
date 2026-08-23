@@ -10,7 +10,7 @@ path = "src/main.rs"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "sync", "process", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "sync", "process", "time", "io-util"] }
 warp = { version = "0.4", features = ["server"] }
 # The cli hands its edits to a running server over http. All of these are already in the tree via
 # warp, so making them direct dependencies compiles no additional crates.
