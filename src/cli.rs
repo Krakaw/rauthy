@@ -181,6 +181,11 @@ pub fn command() -> Command {
              Auth responses always carry X-Rauthy-Authenticated (True/False); a 200 also carries \
              X-Rauthy-Auth-Type naming which rule matched.\n\
              \n\
+             An address that offers ten credentials that do not work inside a minute has its \
+             credentials ignored for a minute. Requests carrying no credentials do not count, \
+             and neither does a token in the path segment - it cannot be told apart from an \
+             ordinary path.\n\
+             \n\
              AUTHORIZATION (first match wins):\n  \
                1. Host header matches a domain regex (see `domain`)\n  \
                2. Client IP is on the allow list (see `ip`), unless IGNORE_IP=true\n  \
@@ -327,7 +332,12 @@ pub fn command() -> Command {
                      The command is run by `sh -c`, so quoting, pipes and redirection work as \
                      written. Nothing waits for it and its output goes nowhere: the auth response \
                      is sent regardless, and a command that fails or is still running after 30s \
-                     is reported in the log. Commands run as the user rauthy runs as.",
+                     is reported in the log. Commands run as the user rauthy runs as.\n\
+                     \n\
+                     Because of that, a running server refuses to register one unless ADMIN_TOKEN \
+                     is set: without it the admin endpoints are guarded only by being on \
+                     loopback, which a reverse proxy forwarding a request satisfies. Set \
+                     ADMIN_TOKEN, or stop the server so the cli edits the auth file directly.",
                 )
                 .after_help(
                     "Examples:\n  \

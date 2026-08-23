@@ -1,3 +1,5 @@
+mod throttle;
+
 use crate::config::Config;
 use crate::config::auth_options::Username;
 use crate::config::command::UserCommand;
@@ -8,6 +10,7 @@ use crate::server::AuthenticationType::{
     BasicAuth, BypassTokenHeader, BypassTokenPath, BypassTokenQuery, ClientIp, DomainRegex,
     Unauthenticated,
 };
+use crate::server::throttle::Throttle;
 use bytes::Bytes;
 use serde::Deserialize;
 use std::net::{IpAddr, SocketAddr};
@@ -199,6 +202,11 @@ fn routes(config: Config) -> impl Filter<Extract = impl Reply, Error = Rejection
     let config = Arc::new(Mutex::new(config));
     let config = warp::any().map(move || Arc::clone(&config));
 
+    // Its own lock, not the config's: a guesser must not end up queued behind a file write, and
+    // counting a failure must not wait on one either.
+    let throttle = Arc::new(Throttle::default());
+    let throttle = warp::any().map(move || Arc::clone(&throttle));
+
     // Who the request is *from*, which is a different question from who it says it is from. The
     // forwarding header is read only when the peer is a proxy the operator named, because an
     // address on the allow list needs no credentials - see config::trusted_proxies.
@@ -240,7 +248,9 @@ fn routes(config: Config) -> impl Filter<Extract = impl Reply, Error = Rejection
         .map(admin_reply);
     let auth_route = warp::any()
         .and(config.clone())
+        .and(throttle)
         .and(ips)
+        .and(warp::addr::remote())
         .and(warp::header::optional::<String>("authorization"))
         .and(warp::header::optional::<String>("x-bypass-token"))
         .and(warp::query().map(|r: AuthQuery| r.token))
@@ -299,6 +309,33 @@ fn admin_reply(outcome: Result<StatusCode, AdminError>) -> AdminResponse {
         .expect("a status and a string body are always a valid response")
 }
 
+/// Refuses a change that registers a command when nothing but being on loopback guards the
+/// admin endpoints.
+///
+/// A loopback guard is satisfied by a reverse proxy forwarding a visitor's request, which is the
+/// deployment the readme describes - so without a shared secret these endpoints are reachable
+/// from the internet. That is bad enough for a password; a command turns it into running a
+/// process as whoever rauthy runs as. The cli hits this too, and has to: its request and an
+/// attacker's are the same request.
+fn commands_are_permitted(
+    mutations: &[Mutation],
+    admin_token: Option<&str>,
+) -> Result<(), AdminError> {
+    if admin_token.is_some()
+        || !mutations
+            .iter()
+            .any(|m| matches!(m, Mutation::AddCommand { .. }))
+    {
+        return Ok(());
+    }
+    Err(AdminError::BadRequest(
+        "Refusing to register a command while ADMIN_TOKEN is unset: the admin endpoints are then \
+         guarded only by being on loopback, which a reverse proxy forwarding a request satisfies. \
+         Set ADMIN_TOKEN, or stop the server and let the cli edit the auth file directly."
+            .to_string(),
+    ))
+}
+
 /// Parses an admin request body, so that a malformed one is answered as a 400 rather than
 /// rejected into the auth route.
 fn parse_body<T: serde::de::DeserializeOwned>(body: &Bytes) -> Result<T, AdminError> {
@@ -317,6 +354,10 @@ pub async fn reload_config(config: Arc<Mutex<Config>>) -> Result<StatusCode, Adm
 pub async fn mutate(body: Bytes, config: Arc<Mutex<Config>>) -> Result<StatusCode, AdminError> {
     let mutation: Mutation = parse_body(&body)?;
     let mut config = config.lock().await;
+    commands_are_permitted(
+        std::slice::from_ref(&mutation),
+        config.admin_token.as_deref(),
+    )?;
     log::info!("Applying change from the cli: {}", mutation);
     config.apply([mutation]).await?;
     Ok(ADMIN_OK)
@@ -327,6 +368,7 @@ pub async fn add_user(body: Bytes, config: Arc<Mutex<Config>>) -> Result<StatusC
     let mutations = user.mutations()?;
 
     let mut config = config.lock().await;
+    commands_are_permitted(&mutations, config.admin_token.as_deref())?;
     for mutation in &mutations {
         log::info!("{}", mutation);
     }
@@ -335,9 +377,26 @@ pub async fn add_user(body: Bytes, config: Arc<Mutex<Config>>) -> Result<StatusC
     Ok(StatusCode::CREATED)
 }
 
+/// The reply that asks for credentials. The only thing a caller learns from it is that they are
+/// not authorized - not whether they were wrong, unknown, or refused for guessing too often.
+fn unauthorized(message: &str) -> Builder {
+    let mut builder = Builder::new()
+        .status(StatusCode::UNAUTHORIZED)
+        .header("X-Rauthy-Authenticated", HeaderValue::from_static("False"));
+    // BASIC_AUTH_MESSAGE is checked when the config is read, so this holds unless the check and
+    // this line disagree - in which case a 401 without the header is still a 401, and the
+    // operator gets a warning naming the value.
+    if let Some(realm) = header_value(&format!("Basic realm=\"{}\"", message)) {
+        builder = builder.header("WWW-Authenticate", realm);
+    }
+    builder
+}
+
 async fn auth(
     config: Arc<Mutex<Config>>,
+    throttle: Arc<Throttle>,
     client_ip: Option<IpAddr>,
+    peer: Option<SocketAddr>,
     auth_header: Option<String>,
     bypass_token_header: Option<String>,
     bypass_token_query: Option<String>,
@@ -355,7 +414,31 @@ async fn auth(
         offered(&Some(bypass_token_path.clone()).filter(|p| !p.trim().is_empty())),
     );
 
+    // Whether this request is a guess at all. A request carrying nothing is not one - it is what
+    // every browser sends before it has been asked for credentials, and counting those would
+    // lock out an office behind one address for browsing normally. A token in the path segment
+    // is indistinguishable from an ordinary path, so it cannot be counted either.
+    let guessing =
+        auth_header.is_some() || bypass_token_query.is_some() || bypass_token_header.is_some();
+    // The address the failures belong to. The client's when we know it; otherwise whoever is
+    // actually holding the socket, so that a proxy forwarding nothing still gets counted.
+    let counted_against = client_ip.or_else(|| peer.map(|peer| peer.ip()));
+
     let mut config = config.lock().await;
+
+    if guessing
+        && let Some(ip) = counted_against
+        && !throttle.allows(ip)
+    {
+        log::warn!(
+            "Refusing to check credentials from {}: too many wrong ones",
+            ip
+        );
+        return Ok(unauthorized(&config.message)
+            .body(String::new())
+            .expect("a status and a string body are always a valid response"));
+    }
+
     let mut logged_in_user: Option<Username> = None;
     let mut authorized = Unauthenticated;
 
@@ -455,19 +538,19 @@ async fn auth(
         }
     }
 
+    if let Some(ip) = counted_against {
+        match authorized {
+            // A run of wrong guesses is a run only until one of them is right.
+            Unauthenticated if guessing => throttle.record_failure(ip),
+            Unauthenticated => {}
+            _ => throttle.record_success(ip),
+        }
+    }
+
     let result = match authorized {
         Unauthenticated => {
             log::debug!("Invalid credentials or IP, requesting auth.");
-            let mut builder = Builder::new()
-                .status(StatusCode::UNAUTHORIZED)
-                .header("X-Rauthy-Authenticated", HeaderValue::from_static("False"));
-            // BASIC_AUTH_MESSAGE is checked when the config is read, so this holds unless the
-            // check and this line disagree - in which case a 401 without the header is still a
-            // 401, and the operator gets a warning naming the value.
-            if let Some(realm) = header_value(&format!("Basic realm=\"{}\"", config.message)) {
-                builder = builder.header("WWW-Authenticate", realm);
-            }
-            builder
+            unauthorized(&config.message)
         }
         _ => {
             let mut builder = Builder::new()
@@ -625,6 +708,81 @@ mod tests {
             StatusCode::UNAUTHORIZED,
             "the client wrote the left of the header; nginx appended the right"
         );
+    }
+
+    /// A bypass token is an arbitrary string that never expires, so unlimited guesses at one is
+    /// the whole of the attack.
+    #[tokio::test]
+    async fn an_address_that_keeps_guessing_stops_being_listened_to() {
+        let filter = routes(test_config());
+        let guess = |token: &'static str| {
+            warp::test::request()
+                .remote_addr("203.0.113.9:5000".parse().unwrap())
+                .path(&format!("/private?token={}", token))
+                .reply(&filter)
+        };
+
+        for _ in 0..10 {
+            assert_eq!(guess("wrong").await.status(), StatusCode::UNAUTHORIZED);
+        }
+        // the real token, now that the budget is spent
+        assert_eq!(guess("s3cret").await.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// Every browser sends one of these before it has been asked for credentials, so counting
+    /// them would lock out everyone behind a shared address for browsing normally.
+    #[tokio::test]
+    async fn a_request_carrying_no_credentials_is_not_a_guess() {
+        let filter = routes(test_config());
+        let plain = || {
+            warp::test::request()
+                .remote_addr("203.0.113.9:5000".parse().unwrap())
+                .path("/private")
+                .reply(&filter)
+        };
+
+        for _ in 0..50 {
+            assert_eq!(plain().await.status(), StatusCode::UNAUTHORIZED);
+        }
+        let allowed = warp::test::request()
+            .remote_addr("203.0.113.9:5000".parse().unwrap())
+            .path("/private?token=s3cret")
+            .reply(&filter)
+            .await;
+        assert_eq!(allowed.status(), StatusCode::OK);
+    }
+
+    /// A loopback guard is satisfied by a proxy forwarding a visitor's request, so registering a
+    /// command that way is remote code execution wearing a reverse proxy.
+    #[tokio::test]
+    async fn a_command_is_not_registered_on_a_loopback_only_guard() {
+        let body = r#"{"username":"alice","command":{"command":"id"}}"#;
+
+        let mut open = test_config();
+        open.admin_token = None;
+        let refused = warp::test::request()
+            .method("POST")
+            .path("/user")
+            .remote_addr("127.0.0.1:5000".parse().unwrap())
+            .body(body)
+            .reply(&routes(open))
+            .await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            String::from_utf8_lossy(refused.body()).contains("ADMIN_TOKEN"),
+            "{:?}",
+            refused.body()
+        );
+
+        // with a shared secret the caller is who they say they are, so it is allowed
+        let allowed = warp::test::request()
+            .method("POST")
+            .path("/user")
+            .header(ADMIN_HEADER, ADMIN_TOKEN)
+            .body(body)
+            .reply(&routes(test_config()))
+            .await;
+        assert_eq!(allowed.status(), StatusCode::CREATED);
     }
 
     #[tokio::test]

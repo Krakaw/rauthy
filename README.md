@@ -74,7 +74,13 @@ Note that `$request_uri` forwards the visitor's original path, so a request for 
 at Rauthy on that path. Set `ADMIN_TOKEN` whenever Rauthy sits behind a proxy: the admin endpoints
 (`/reload`, `/mutate`, `POST /user`) then require it in an `x-rauthy-admin` header, and a request
 without it is treated as an ordinary auth check. Without `ADMIN_TOKEN` they accept any client on
-the loopback interface, which includes the proxy.
+the loopback interface, which includes the proxy — so registering a command (`rauthy cmd`, or the
+`command` field of `POST /user`) against a running server requires `ADMIN_TOKEN` regardless, since
+a command runs a process.
+
+An address that offers ten credentials that don't work inside a minute stops having its
+credentials checked for a minute. Requests carrying no credentials aren't counted, so a browser's
+first unauthenticated request costs nothing.
 
 ### Docker
 
