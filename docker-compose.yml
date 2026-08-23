@@ -6,17 +6,23 @@ services:
       - LISTEN=0.0.0.0:3031
       - BASIC_AUTH_MESSAGE="Rauthy 🦖🛡️ says no!"
       - AUTH_FILE=/var/lib/rauthy/auth.json
-      # IP auth is off here, and has to be. Nothing reaches this container except through
-      # docker's nat, so every client arrives as the gateway's address - the first successful
-      # password or token auth would allow list that one address, and from then on anybody at
-      # all is authorized with no credentials. Put a reverse proxy in front, name it in
-      # TRUSTED_PROXIES so rauthy reads its X-Forwarded-For, and only then set this to false.
-      - IGNORE_IP=true
-      #- TRUSTED_PROXIES=<the address your reverse proxy connects from>
-      # How long an allow list entry lasts, once IP auth is on at all.
+      # Rauthy sits behind nginx, and nginx's X-Forwarded-For is the only thing here that knows
+      # which client a request came from - inside a container every request arrives from docker's
+      # nat gateway, nginx included. So the gateway has to be trusted, or every client looks like
+      # one address and the first successful auth allow lists all of them.
+      #
+      # This is safe only because the port below is bound to the host's loopback: the gateway is
+      # then reachable only by nginx on the host. Publish the port more widely and anything that
+      # can reach it inherits that trust, and can name its own address in X-Forwarded-For.
+      - TRUSTED_PROXIES=172.16.0.0/12,192.168.0.0/16,10.0.0.0/8
+      # How long an allow list entry lasts once granted. Unset, entries never expire.
       - IP_TTL=30d
     ports:
-      - 3031:3031
+      # Loopback only. Rauthy answers "is this request authorized" and nothing else needs to ask
+      # it - nginx on this host does, over loopback. Anything else that can reach this port is
+      # trusted by TRUSTED_PROXIES above to say where it is forwarding from. If nginx runs on
+      # another machine, publish this properly and narrow TRUSTED_PROXIES to that machine.
+      - 127.0.0.1:3031:3031
     restart: unless-stopped
     volumes:
     # The image runs as a non-root `rauthy` user whose home this is. A volume that starts out

@@ -103,12 +103,12 @@ The image runs as a non-root `rauthy` user (uid 999) whose home, `/var/lib/rauth
 directory — see the comment in `docker-compose.yml` if you are moving an existing volume over from
 `/root/config`.
 
-`docker-compose.yml` ships with `IGNORE_IP=true`, and you want it that way until a reverse proxy
-is in front. Nothing reaches the container except through Docker's NAT, so every client arrives as
-the gateway's address: with IP auth on, the first successful password or token auth allow-lists
-that one address and everyone else is then authorized with no credentials at all. Put a proxy in
-front, set `TRUSTED_PROXIES` to the address it connects from so Rauthy reads its
-`X-Forwarded-For`, and only then turn IP auth back on.
+Inside a container every request arrives from Docker's NAT gateway — nginx included — so
+`X-Forwarded-For` is the only thing that knows which client a request came from, and
+`docker-compose.yml` trusts the gateway so Rauthy reads it. That is safe only because the port is
+bound to `127.0.0.1`: nginx on the host can reach it and nothing else can. Publish the port more
+widely and anything that reaches it inherits that trust and can name its own address. If nginx
+runs on another machine, publish the port properly and narrow `TRUSTED_PROXIES` to that machine.
 
 ### systemd
 
