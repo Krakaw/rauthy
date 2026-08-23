@@ -74,9 +74,71 @@ impl AddUser {
     }
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 struct AuthQuery {
     token: Option<String>,
+}
+
+/// Where a request came from.
+struct Origin {
+    /// The address rauthy is willing to hold the request against, if any.
+    client_ip: Option<IpAddr>,
+    /// Whoever actually holds the socket. Not the client when a proxy is in front, but always
+    /// somebody, which is what makes it a usable fallback for counting failures.
+    peer: Option<SocketAddr>,
+    host: Option<String>,
+}
+
+impl Origin {
+    /// The address a failed guess is counted against: the client's when it is known, otherwise
+    /// whoever sent the request, so a proxy that forwards nothing still gets counted.
+    fn counted_against(&self) -> Option<IpAddr> {
+        self.client_ip.or_else(|| self.peer.map(|peer| peer.ip()))
+    }
+}
+
+/// What a request offered as a credential, in each of the places rauthy looks.
+struct Offered {
+    basic: Option<String>,
+    header_token: Option<String>,
+    query_token: Option<String>,
+    path: String,
+}
+
+impl Offered {
+    /// Whether this request is a guess at all.
+    ///
+    /// A request carrying nothing is not one: it is what every browser sends before it has been
+    /// asked for credentials, so counting those would let an office behind a single address lock
+    /// itself out by browsing. The path is not counted either - a trailing segment that is not a
+    /// token is just a url.
+    fn is_a_guess(&self) -> bool {
+        self.basic.is_some() || self.header_token.is_some() || self.query_token.is_some()
+    }
+
+    /// The final path segment, which may be a bypass token.
+    ///
+    /// Empty segments are skipped, so that a trailing slash does not hide the token in front of
+    /// it - `/a/token` and `/a/token/` name the same thing to everyone except a naive split.
+    fn path_token(&self) -> &str {
+        self.path
+            .rsplit('/')
+            .find(|segment| !segment.trim().is_empty())
+            .unwrap_or("")
+    }
+
+    /// The credential in an `Authorization: Basic` header.
+    ///
+    /// The scheme is case insensitive per rfc 7617, and clients do send `basic`. This used to be
+    /// `replace("Basic ", "")`, which both missed those and rewrote the credential itself if the
+    /// text happened to appear inside it.
+    fn basic_credential(&self) -> Option<&str> {
+        let header = self.basic.as_ref()?.trim();
+        let (scheme, credential) = header.split_once(' ')?;
+        scheme
+            .eq_ignore_ascii_case("basic")
+            .then(|| credential.trim())
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -106,6 +168,11 @@ impl AuthenticationType {
     }
 }
 
+/// How large an admin request body may be. One username, password, token and command; the
+/// generous end of that is still a few hundred bytes. Without a bound `body::bytes` buffers
+/// whatever arrives, and these endpoints answer any loopback client when ADMIN_TOKEN is unset.
+const MAX_ADMIN_BODY: u64 = 64 * 1024;
+
 /// Comparison that does not return early, so a wrong token cannot be discovered a byte at a time.
 fn secret_eq(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
@@ -118,7 +185,7 @@ fn secret_eq(a: &str, b: &str) -> bool {
 /// back to the password, so either one in a log file is the credential itself - sitting in
 /// journald, in a shipped log, in a paste of a debug session. Whether one was offered is what
 /// makes the log useful; which one it was is what makes it dangerous.
-fn offered(secret: &Option<String>) -> &'static str {
+fn presence(secret: &Option<String>) -> &'static str {
     match secret {
         Some(_) => "offered",
         None => "none",
@@ -234,6 +301,7 @@ fn routes(config: Config) -> impl Filter<Extract = impl Reply, Error = Rejection
         .and(warp::path::end())
         .and(warp::post())
         .and(admin_guard(admin_token.clone()))
+        .and(warp::body::content_length_limit(MAX_ADMIN_BODY))
         .and(warp::body::bytes())
         .and(config.clone())
         .then(mutate)
@@ -242,20 +310,34 @@ fn routes(config: Config) -> impl Filter<Extract = impl Reply, Error = Rejection
         .and(warp::path::end())
         .and(warp::post())
         .and(admin_guard(admin_token))
+        .and(warp::body::content_length_limit(MAX_ADMIN_BODY))
         .and(warp::body::bytes())
         .and(config.clone())
         .then(add_user)
         .map(admin_reply);
+    let origin = ips
+        .and(warp::addr::remote())
+        .and(warp::header::optional::<String>("host"))
+        .map(|client_ip, peer, host| Origin {
+            client_ip,
+            peer,
+            host,
+        });
+    let offered = warp::header::optional::<String>("authorization")
+        .and(warp::header::optional::<String>("x-bypass-token"))
+        .and(warp::query().map(|query: AuthQuery| query.token))
+        .and(warp::path::tail().map(|tail: Tail| tail.as_str().to_string()))
+        .map(|basic, header_token, query_token, path| Offered {
+            basic,
+            header_token,
+            query_token,
+            path,
+        });
     let auth_route = warp::any()
         .and(config.clone())
         .and(throttle)
-        .and(ips)
-        .and(warp::addr::remote())
-        .and(warp::header::optional::<String>("authorization"))
-        .and(warp::header::optional::<String>("x-bypass-token"))
-        .and(warp::query().map(|r: AuthQuery| r.token))
-        .and(warp::path::tail().map(|s: Tail| s.as_str().to_string()))
-        .and(warp::header::optional::<String>("host"))
+        .and(origin)
+        .and(offered)
         .and_then(auth);
     user_route
         .or(mutate_route)
@@ -395,34 +477,30 @@ fn unauthorized(message: &str) -> Builder {
 async fn auth(
     config: Arc<Mutex<Config>>,
     throttle: Arc<Throttle>,
-    client_ip: Option<IpAddr>,
-    peer: Option<SocketAddr>,
-    auth_header: Option<String>,
-    bypass_token_header: Option<String>,
-    bypass_token_query: Option<String>,
-    bypass_token_path: String,
-    host: Option<String>,
+    origin: Origin,
+    offered: Offered,
 ) -> Result<impl Reply, warp::Rejection> {
+    let Origin {
+        client_ip, host, ..
+    } = &origin;
     log::debug!(
         "Auth request from {:?} for host {:?}: authorization {}, query token {}, header token {}, \
          path token {}",
         client_ip,
         host,
-        offered(&auth_header),
-        offered(&bypass_token_query),
-        offered(&bypass_token_header),
-        offered(&Some(bypass_token_path.clone()).filter(|p| !p.trim().is_empty())),
+        presence(&offered.basic),
+        presence(&offered.query_token),
+        presence(&offered.header_token),
+        if offered.path_token().is_empty() {
+            "none"
+        } else {
+            "offered"
+        },
     );
 
-    // Whether this request is a guess at all. A request carrying nothing is not one - it is what
-    // every browser sends before it has been asked for credentials, and counting those would
-    // lock out an office behind one address for browsing normally. A token in the path segment
-    // is indistinguishable from an ordinary path, so it cannot be counted either.
-    let guessing =
-        auth_header.is_some() || bypass_token_query.is_some() || bypass_token_header.is_some();
-    // The address the failures belong to. The client's when we know it; otherwise whoever is
-    // actually holding the socket, so that a proxy forwarding nothing still gets counted.
-    let counted_against = client_ip.or_else(|| peer.map(|peer| peer.ip()));
+    let guessing = offered.is_a_guess();
+    let counted_against = origin.counted_against();
+    let client_ip = *client_ip;
 
     let mut config = config.lock().await;
 
@@ -443,7 +521,7 @@ async fn auth(
     let mut authorized = Unauthenticated;
 
     if authorized == Unauthenticated
-        && let Some(host) = &host
+        && let Some(host) = host
         && !config.auth_options.domains.is_empty()
         && config.auth_options.domains.iter().any(|r| r.is_match(host))
     {
@@ -464,13 +542,9 @@ async fn auth(
     }
 
     if authorized == Unauthenticated
-        && let Some(auth_header) = auth_header
+        && let Some(credential) = offered.basic_credential()
     {
-        //Check the basic auth
-        let password_map = &config.auth_options.passwords.clone();
-        logged_in_user = password_map
-            .get(&auth_header.replace("Basic ", ""))
-            .cloned();
+        logged_in_user = config.auth_options.passwords.get(credential).cloned();
         if logged_in_user.is_some() {
             log::debug!("Found basic auth user {:?}", logged_in_user);
             authorized = BasicAuth;
@@ -480,7 +554,7 @@ async fn auth(
     }
 
     if authorized == Unauthenticated
-        && let Some(token) = &bypass_token_query
+        && let Some(token) = &offered.query_token
         && let Some(user) = config.auth_options.check_token(token)
     {
         authorized = BypassTokenQuery;
@@ -489,7 +563,7 @@ async fn auth(
     }
 
     if authorized == Unauthenticated
-        && let Some(token) = &bypass_token_header
+        && let Some(token) = &offered.header_token
         && let Some(user) = config.auth_options.check_token(token)
     {
         authorized = BypassTokenHeader;
@@ -497,13 +571,11 @@ async fn auth(
         log::debug!("Header token matched user: {:?}", logged_in_user);
     }
 
-    if authorized == Unauthenticated && !bypass_token_path.trim().is_empty() {
-        let token = bypass_token_path
-            .rsplit('/')
-            .next()
-            .unwrap_or("")
-            .to_string();
-        if let Some(user) = config.auth_options.check_token(&token) {
+    if authorized == Unauthenticated
+        && let token = offered.path_token()
+        && !token.is_empty()
+    {
+        if let Some(user) = config.auth_options.check_token(token) {
             authorized = BypassTokenPath;
             logged_in_user = Some(user);
             log::debug!("Path token matched user: {:?}", logged_in_user);
@@ -517,10 +589,11 @@ async fn auth(
         && let Some(user) = logged_in_user.clone()
     {
         log::debug!("Found user {:?}", user);
-        if let Some(client_ip) = client_ip {
-            // Add the client ip
-            config.auth_options.add_ip_and_user(client_ip, Some(&user));
-
+        // Only when it actually adds something: otherwise every request by an already known
+        // user rewrites the whole auth file, on the auth path, holding the lock.
+        if let Some(client_ip) = client_ip
+            && config.auth_options.add_ip_and_user(client_ip, Some(&user))
+        {
             config.write().await?;
             log::info!(
                 "Successful Authentication for '{}' from '{}' - adding ip to allow list",
@@ -783,6 +856,66 @@ mod tests {
             .reply(&routes(test_config()))
             .await;
         assert_eq!(allowed.status(), StatusCode::CREATED);
+    }
+
+    /// rfc 7617 makes the scheme case insensitive, and clients send `basic`. The old
+    /// `replace("Basic ", "")` matched neither that nor a credential with the text inside it.
+    #[tokio::test]
+    async fn the_basic_auth_scheme_is_read_the_way_the_rfc_defines_it() {
+        let filter = routes(test_config());
+        let with = |header: &'static str| {
+            warp::test::request()
+                .path("/private")
+                .header("authorization", header)
+                .reply(&filter)
+        };
+
+        // base64("alice:hunter2")
+        assert_eq!(with("Basic YWxpY2U6aHVudGVyMg==").await.status(), 200);
+        assert_eq!(with("basic YWxpY2U6aHVudGVyMg==").await.status(), 200);
+        assert_eq!(with("BASIC YWxpY2U6aHVudGVyMg==").await.status(), 200);
+        assert_eq!(with("Bearer YWxpY2U6aHVudGVyMg==").await.status(), 401);
+        assert_eq!(with("YWxpY2U6aHVudGVyMg==").await.status(), 401);
+    }
+
+    /// `/a/token` and `/a/token/` are the same url to everyone but a naive split.
+    #[tokio::test]
+    async fn a_path_token_is_found_through_a_trailing_slash() {
+        let filter = routes(test_config());
+        let at = |path: &'static str| warp::test::request().path(path).reply(&filter);
+
+        assert_eq!(at("/a/b/s3cret").await.status(), 200);
+        assert_eq!(at("/a/b/s3cret/").await.status(), 200);
+        assert_eq!(at("/a/b/s3cret//").await.status(), 200);
+        assert_eq!(at("/a/b/wrong/").await.status(), 401);
+    }
+
+    /// `body::bytes` buffers whatever arrives, and these endpoints answer any loopback client
+    /// when ADMIN_TOKEN is unset. The limit reads Content-Length, so an oversized body is
+    /// refused before any of it is held.
+    #[tokio::test]
+    async fn an_admin_body_has_a_size_to_it() {
+        let filter = routes(test_config());
+        let admin = |body: String| {
+            warp::test::request()
+                .method("POST")
+                .path("/user")
+                .header(ADMIN_HEADER, ADMIN_TOKEN)
+                .body(body)
+                .reply(&filter)
+        };
+
+        let ordinary = admin(r#"{"username":"alice","password":"pw"}"#.to_string()).await;
+        assert_eq!(ordinary.status(), StatusCode::CREATED);
+
+        // 401 rather than 413: the limit rejects, and a rejected admin request falls through to
+        // the auth route - the same reason a proxy-forwarded /user gets an auth decision.
+        let huge = admin(format!(
+            r#"{{"username":"{}"}}"#,
+            "a".repeat(MAX_ADMIN_BODY as usize)
+        ))
+        .await;
+        assert_eq!(huge.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

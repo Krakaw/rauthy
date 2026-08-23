@@ -56,14 +56,8 @@ impl Config {
         // An empty value is treated as unset, so that ADMIN_TOKEN= cannot become an empty secret
         // that any client can present.
         let admin_token = dotenvy::var("ADMIN_TOKEN").ok().filter(|t| !t.is_empty());
-        let include_user_header = dotenvy::var("INCLUDE_USER_HEADER")
-            .ok()
-            .map(|b| b.parse().unwrap_or(false))
-            .unwrap_or(false);
-        let ignore_ip = dotenvy::var("IGNORE_IP")
-            .ok()
-            .map(|b| b.parse().unwrap_or(false))
-            .unwrap_or(false);
+        let include_user_header = flag("INCLUDE_USER_HEADER")?;
+        let ignore_ip = flag("IGNORE_IP")?;
         // Loopback by default: a reverse proxy on the same host is the deployment the readme
         // describes, and it is the only one where believing a forwarding header is not simply
         // taking the word of whoever sent the request.
@@ -195,6 +189,20 @@ async fn write_private(path: &str, contents: &str) -> std::io::Result<()> {
     file.write_all(contents.as_bytes()).await?;
     // The rename that follows is atomic, but only with respect to contents already on the disk.
     file.sync_all().await
+}
+
+/// A boolean setting, false when unset.
+///
+/// Anything that is not `true` or `false` is an error rather than a false. `IGNORE_IP=TRUE` and
+/// `IGNORE_IP=1` both used to read as "off", which for a setting whose whole job is to turn off
+/// an authorization rule is a misconfiguration that says nothing and does the opposite.
+fn flag(name: &str) -> Result<bool, RauthyError> {
+    match dotenvy::var(name) {
+        Err(_) => Ok(false),
+        Ok(raw) => raw.trim().parse().map_err(|_| {
+            RauthyError::Config(format!("{} must be true or false, not {:?}", name, raw))
+        }),
+    }
 }
 
 /// Reads and parses the auth file. `Ok(None)` means it does not exist yet.

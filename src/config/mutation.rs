@@ -69,7 +69,11 @@ impl Mutation {
             Mutation::ClearDomains => options.clear_domain_regexes(),
             Mutation::AddCommand { username, command } => options.add_command(&username, command),
             Mutation::ClearCommands { username } => options.remove_all_commands(username),
-            Mutation::AddIp { ip, username } => options.add_ip_and_user(ip, username.as_ref()),
+            // Whether it changed anything is only of interest to the auth path, which uses it
+            // to skip a write. An edit asked for explicitly is written either way.
+            Mutation::AddIp { ip, username } => {
+                options.add_ip_and_user(ip, username.as_ref());
+            }
             Mutation::RemoveIp { ip } => options.remove_ip(&ip),
             Mutation::ClearIps => options.clear_ips(),
         }

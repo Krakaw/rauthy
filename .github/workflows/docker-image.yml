@@ -15,8 +15,33 @@ env:
 
 jobs:
 
+  # The image built below is only worth pushing if this passed. Nothing ran these before, so a
+  # failing test or a clippy warning reached a tagged image without anything objecting.
+  check:
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test
+        run: cargo test
+
   build:
 
+    needs: check
     runs-on: ubuntu-latest
     permissions:
       contents: read

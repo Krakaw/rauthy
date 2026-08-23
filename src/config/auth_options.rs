@@ -68,7 +68,7 @@ impl AuthOptions {
         self.passwords.insert(encoded, username.clone());
     }
 
-    pub fn check_token(&mut self, token: &String) -> Option<Username> {
+    pub fn check_token(&self, token: &str) -> Option<Username> {
         self.tokens.get(token).cloned()
     }
 
@@ -76,7 +76,7 @@ impl AuthOptions {
         self.tokens.insert(token, username);
     }
 
-    pub fn remove_token(&mut self, token: &String) {
+    pub fn remove_token(&mut self, token: &str) {
         self.tokens.remove(token);
     }
 
@@ -105,12 +105,21 @@ impl AuthOptions {
         }
     }
 
-    pub fn add_ip_and_user(&mut self, ip: IpAddr, username: Option<&Username>) {
-        let entry = self.ips.entry(ip).or_insert(vec![]);
-        if let Some(username) = username
-            && entry.iter().filter(|u| u == &username).count() == 0
-        {
-            entry.push(username.clone());
+    /// Records `ip` as allowed, and returns whether that changed anything.
+    ///
+    /// The answer is what lets the caller skip a write. Every successful auth reaches here, and
+    /// most of them are a user who was already recorded - serialising and rewriting the whole
+    /// file to store what it already said is work done on the auth path, under the lock.
+    pub fn add_ip_and_user(&mut self, ip: IpAddr, username: Option<&Username>) -> bool {
+        let entry = self.ips.entry(ip);
+        let known = matches!(entry, std::collections::hash_map::Entry::Occupied(_));
+        let users = entry.or_default();
+        match username {
+            Some(username) if !users.contains(username) => {
+                users.push(username.clone());
+                true
+            }
+            _ => !known,
         }
     }
 
@@ -172,6 +181,22 @@ mod tests {
         opts.set_password(&"bob".into(), "pass");
         // padded URL-safe base64 of "bob:pass" — existing auth.json files depend on this exact key
         assert!(opts.passwords.contains_key("Ym9iOnBhc3M="));
+    }
+
+    #[test]
+    fn allowing_an_ip_reports_whether_it_changed_anything() {
+        let mut opts = AuthOptions::default();
+        let ip = "10.0.0.1".parse().unwrap();
+        let alice: Username = "alice".into();
+
+        assert!(opts.add_ip_and_user(ip, Some(&alice)));
+        assert!(!opts.add_ip_and_user(ip, Some(&alice)), "already recorded");
+        assert!(opts.add_ip_and_user(ip, Some(&"bob".into())), "a new user");
+        assert!(
+            !opts.add_ip_and_user(ip, None),
+            "the ip was already allowed"
+        );
+        assert!(opts.add_ip_and_user("10.0.0.2".parse().unwrap(), None));
     }
 
     #[test]
