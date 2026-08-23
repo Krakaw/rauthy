@@ -10,6 +10,8 @@ services:
       # every client shares the address of docker's nat. These are docker's default bridge
       # ranges; narrow them to your proxy if you know it.
       - TRUSTED_PROXIES=172.16.0.0/12,192.168.0.0/16
+      # Allow list entries expire this long after they are granted. Unset, they never do.
+      - IP_TTL=30d
     ports:
       - 3031:3031
     restart: unless-stopped

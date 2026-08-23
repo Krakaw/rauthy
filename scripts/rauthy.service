@@ -41,6 +41,9 @@ Environment=RUST_LOG=info
 #Environment=BASIC_AUTH_MESSAGE=Rauthy says no!
 #Environment=INCLUDE_USER_HEADER=false
 #Environment=IGNORE_IP=false
+# How long an allow list entry lasts (30d, 12h, 90m, 45s, or seconds). Unset, entries never
+# expire - which means an address that changes hands keeps its access.
+#Environment=IP_TTL=30d
 # Whose X-Forwarded-For is believed; everyone else is judged by the address they connect from.
 # The default is loopback, which is right for a reverse proxy on this host. Set it if the proxy
 # is elsewhere, or its clients all share its address once one of them authenticates.

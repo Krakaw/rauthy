@@ -1,7 +1,7 @@
 mod throttle;
 
 use crate::config::Config;
-use crate::config::auth_options::Username;
+use crate::config::auth_options::{Username, now_seconds};
 use crate::config::command::UserCommand;
 use crate::config::mutation::Mutation;
 use crate::error::RauthyError;
@@ -514,6 +514,14 @@ async fn auth(
             .expect("a status and a string body are always a valid response"));
     }
 
+    // Before the allow list is consulted, so an entry that has run out is never the thing that
+    // authorizes a request - not even the one that notices it has run out.
+    if let Some(ttl) = config.ip_ttl
+        && config.auth_options.expire_ips(ttl, now_seconds())
+    {
+        config.write().await?;
+    }
+
     let mut logged_in_user: Option<Username> = None;
     let mut authorized = Unauthenticated;
 
@@ -659,6 +667,7 @@ mod tests {
             include_user_header: true,
             ignore_ip: false,
             trusted_proxies: TrustedProxies::loopback(),
+            ip_ttl: None,
         }
     }
 
@@ -904,6 +913,53 @@ mod tests {
         ))
         .await;
         assert_eq!(huge.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// The allow list is the one credential a caller never presents, so it is the one that has
+    /// to stop working on its own.
+    #[tokio::test]
+    async fn an_allow_list_entry_stops_working_once_its_ttl_has_run_out() {
+        let ip: IpAddr = "203.0.113.9".parse().unwrap();
+        let from_that_address = || {
+            warp::test::request()
+                .remote_addr("203.0.113.9:5000".parse().unwrap())
+                .path("/private")
+        };
+
+        let mut config = test_config();
+        config.ip_ttl = Some(std::time::Duration::from_secs(60));
+        config.auth_options.add_ip_and_user(ip, None);
+
+        let mut expired = config.clone();
+        assert_eq!(
+            from_that_address().reply(&routes(config)).await.status(),
+            StatusCode::OK
+        );
+
+        // the same entry, granted a minute and a second ago
+        let granted = expired.auth_options.ip_granted[&ip];
+        expired.auth_options.ip_granted.insert(ip, granted - 61);
+        assert_eq!(
+            from_that_address().reply(&routes(expired)).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    /// The default, and what rauthy has always done.
+    #[tokio::test]
+    async fn without_a_ttl_an_allow_list_entry_lasts() {
+        let ip: IpAddr = "203.0.113.9".parse().unwrap();
+        let mut config = test_config();
+        assert!(config.ip_ttl.is_none());
+        config.auth_options.add_ip_and_user(ip, None);
+        config.auth_options.ip_granted.insert(ip, 0); // granted in 1970
+
+        let reply = warp::test::request()
+            .remote_addr("203.0.113.9:5000".parse().unwrap())
+            .path("/private")
+            .reply(&routes(config))
+            .await;
+        assert_eq!(reply.status(), StatusCode::OK);
     }
 
     #[tokio::test]

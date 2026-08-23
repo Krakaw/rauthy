@@ -76,6 +76,14 @@ the loopback interface, which includes the proxy — so registering a command (`
 `command` field of `POST /user`) against a running server requires `ADMIN_TOKEN` regardless, since
 a command runs a process.
 
+After a successful password or token auth, the client's IP is allow-listed and needs no
+credentials at all. Set `IP_TTL` (`30d`, `12h`, `90m`, `45s`, or seconds) so those entries expire
+— a dynamic address changes hands, and whoever gets it next inherits the access. The clock starts
+when the entry is granted and using it doesn't extend it, so a user re-authenticates once per
+`IP_TTL`. Leave `IP_TTL` unset and entries never expire, which is what Rauthy has always done;
+entries carried over from an older `auth.json` have no recorded age and never expire either, so
+`rauthy ip -C` is how you start fresh.
+
 Domain matching was removed in favour of nothing: it authorized a request whose `Host` header
 matched a regex, and `Host` is written by the client, so `Host: example.com` was enough to get
 in. If you want a vhost to be public, give it a `location` with no `auth_request`.

@@ -139,6 +139,8 @@ pub fn command() -> Command {
                BASIC_AUTH_MESSAGE  WWW-Authenticate realm message [default: \"Rauthy says no!\"]\n  \
                INCLUDE_USER_HEADER Return the matched username as X-Rauthy-User [default: false]\n  \
                IGNORE_IP           Never auto-authorize by client IP [default: false]\n  \
+               IP_TTL              How long an allow list entry lasts, as 30d/12h/90m/45s or \
+                                   a number of seconds. Unset, entries never expire\n  \
                ADMIN_TOKEN         Secret required by the admin endpoints, sent as the \
                                    x-rauthy-admin header. Unset, they answer loopback \
                                    clients only\n  \
@@ -323,7 +325,13 @@ pub fn command() -> Command {
                 .long_about(
                     "Manage the IP allow list. Any request from a listed IP is authorized without \
                      credentials, so the list grows on its own: every successful password or token \
-                     auth adds the client's IP. Clear it when a lease changes hands. Set \
+                     auth adds the client's IP.\n\
+                     \n\
+                     Set IP_TTL so entries expire on their own - a dynamic address changes hands, \
+                     and whoever gets it next inherits the access. The clock starts when the entry \
+                     is granted and is not extended by using it, so a user re-authenticates once \
+                     per IP_TTL. Entries from an auth file written before rauthy recorded grant \
+                     times have no age and never expire; clear them with -C to start fresh. Set \
                      IGNORE_IP=true to disable IP auth entirely.",
                 )
                 .after_help(

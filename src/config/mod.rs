@@ -12,6 +12,7 @@ use std::io::ErrorKind;
 use std::net::SocketAddr;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
 #[derive(Clone, Debug)]
@@ -27,6 +28,8 @@ pub struct Config {
     pub ignore_ip: bool,
     /// Whose `X-Forwarded-For` rauthy reads. Nobody else's claim about their own address counts.
     pub trusted_proxies: TrustedProxies,
+    /// How long an allow list entry lasts. `None` - the default - is for ever.
+    pub ip_ttl: Option<Duration>,
 }
 
 impl Config {
@@ -82,6 +85,24 @@ impl Config {
             }
         };
 
+        // Unset means for ever, which is what rauthy has always done: an allow list entry that
+        // started expiring because somebody upgraded would lock people out of the thing being
+        // guarded, without anyone having asked for it. .env.sample suggests a value to set.
+        let ip_ttl = match dotenvy::var("IP_TTL") {
+            Ok(raw) if !raw.trim().is_empty() => Some(parse_duration(&raw).ok_or_else(|| {
+                RauthyError::Config(format!(
+                    "IP_TTL {:?} is not a duration - write it as 30d, 12h, 90m, 45s, or a number \
+                     of seconds. Leave it unset for entries that never expire.",
+                    raw
+                ))
+            })?),
+            _ => None,
+        };
+        match ip_ttl {
+            Some(ttl) => log::info!("Allow list entries expire {:?} after they are granted", ttl),
+            None => log::debug!("IP_TTL is not set, so allow list entries never expire"),
+        }
+
         Ok(Config {
             listen,
             message,
@@ -91,6 +112,7 @@ impl Config {
             include_user_header,
             ignore_ip,
             trusted_proxies,
+            ip_ttl,
         })
     }
 
@@ -191,6 +213,22 @@ async fn write_private(path: &str, contents: &str) -> std::io::Result<()> {
     file.sync_all().await
 }
 
+/// A duration written the way a person writes one: `30d`, `12h`, `90m`, `45s`, or a bare number
+/// of seconds. `None` when it is not one, or when it is zero - zero would mean an allow list
+/// entry that expires before it can be used, and the way to ask for no allow list is IGNORE_IP.
+fn parse_duration(raw: &str) -> Option<Duration> {
+    let raw = raw.trim();
+    let (value, unit) = match raw.chars().last()? {
+        's' => (&raw[..raw.len() - 1], 1),
+        'm' => (&raw[..raw.len() - 1], 60),
+        'h' => (&raw[..raw.len() - 1], 60 * 60),
+        'd' => (&raw[..raw.len() - 1], 60 * 60 * 24),
+        _ => (raw, 1),
+    };
+    let seconds = value.trim().parse::<u64>().ok()?.checked_mul(unit)?;
+    (seconds > 0).then(|| Duration::from_secs(seconds))
+}
+
 /// A boolean setting, false when unset.
 ///
 /// Anything that is not `true` or `false` is an error rather than a false. `IGNORE_IP=TRUE` and
@@ -242,5 +280,29 @@ async fn read_auth_file(path: &str) -> Result<Option<AuthOptions>, RauthyError> 
             "Error reading {}: {}",
             path, e
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_duration_is_read_the_way_it_is_written() {
+        let secs = |raw: &str| parse_duration(raw).map(|d| d.as_secs());
+
+        assert_eq!(secs("45s"), Some(45));
+        assert_eq!(secs("90m"), Some(5_400));
+        assert_eq!(secs("12h"), Some(43_200));
+        assert_eq!(secs("30d"), Some(2_592_000));
+        assert_eq!(secs(" 3600 "), Some(3_600), "a bare number is seconds");
+
+        assert_eq!(secs("0"), None, "an entry that expires before it is used");
+        assert_eq!(secs("0d"), None);
+        assert_eq!(secs("forever"), None);
+        assert_eq!(secs("30 days"), None);
+        assert_eq!(secs("-1"), None);
+        assert_eq!(secs(""), None);
+        assert_eq!(secs("d"), None);
     }
 }

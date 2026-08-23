@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fmt::Formatter;
 use std::hash::Hash;
 use std::net::IpAddr;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Hash, Serialize, Deserialize, Debug, Default, Clone, Eq, PartialEq)]
 pub struct Username(String);
@@ -46,6 +47,23 @@ pub struct AuthOptions {
     pub passwords: HashMap<String, Username>,
     pub commands: HashMap<Username, Vec<UserCommand>>,
     pub tokens: HashMap<String, Username>,
+    /// When each allowed address was granted, in seconds since the epoch, for `IP_TTL`.
+    ///
+    /// Its own map rather than a field on the entry, so that an auth file written before this
+    /// existed still parses - and so that an address in `ips` with nothing here is a real state
+    /// and not a missing one. That address has no known age, so it never expires; the only
+    /// honest alternatives were to guess an age or to delete it, and neither is rauthy's to do.
+    #[serde(default)]
+    pub ip_granted: HashMap<IpAddr, u64>,
+}
+
+/// Now, in seconds since the epoch. Wall clock rather than `Instant` because these outlive the
+/// process - an allow list that reset its ages on every restart would never expire anything.
+pub fn now_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or(0)
 }
 
 impl AuthOptions {
@@ -111,6 +129,12 @@ impl AuthOptions {
         let entry = self.ips.entry(ip);
         let known = matches!(entry, std::collections::hash_map::Entry::Occupied(_));
         let users = entry.or_default();
+        if !known {
+            // Only when the address is newly allowed. Restamping on every successful auth would
+            // make the ttl a sliding window that an active user never reaches the end of, and
+            // would put a write back on the auth path for every request by a known user.
+            self.ip_granted.insert(ip, now_seconds());
+        }
         match username {
             Some(username) if !users.contains(username) => {
                 users.push(username.clone());
@@ -122,10 +146,34 @@ impl AuthOptions {
 
     pub fn remove_ip(&mut self, ip: &IpAddr) {
         self.ips.remove(ip);
+        self.ip_granted.remove(ip);
     }
 
     pub fn clear_ips(&mut self) {
         self.ips.clear();
+        self.ip_granted.clear();
+    }
+
+    /// Drops every address granted longer ago than `ttl`, and says whether it dropped any.
+    ///
+    /// An address with no grant time recorded is left alone. Those come from an auth file written
+    /// before rauthy recorded one, so their age is not merely unknown but unknowable - expiring
+    /// them would be picking a moment out of the air, and picking it wrong locks people out of
+    /// the thing rauthy is guarding. `rauthy ip -C` is how an operator asks for that instead.
+    pub fn expire_ips(&mut self, ttl: Duration, now: u64) -> bool {
+        let cutoff = now.saturating_sub(ttl.as_secs());
+        let expired: Vec<IpAddr> = self
+            .ip_granted
+            .iter()
+            .filter(|(_, granted)| **granted <= cutoff)
+            .map(|(ip, _)| *ip)
+            .collect();
+        for ip in &expired {
+            log::info!("Allow list entry for {} has expired", ip);
+            self.ips.remove(ip);
+            self.ip_granted.remove(ip);
+        }
+        !expired.is_empty()
     }
 }
 
@@ -180,6 +228,59 @@ mod tests {
             "the ip was already allowed"
         );
         assert!(opts.add_ip_and_user("10.0.0.2".parse().unwrap(), None));
+    }
+
+    #[test]
+    fn an_address_expires_a_ttl_after_it_was_granted() {
+        let ttl = Duration::from_secs(60);
+        let now = 10_000;
+        let mut opts = AuthOptions::default();
+
+        let fresh: IpAddr = "10.0.0.1".parse().unwrap();
+        let stale: IpAddr = "10.0.0.2".parse().unwrap();
+        opts.add_ip_and_user(fresh, None);
+        opts.add_ip_and_user(stale, None);
+        opts.ip_granted.insert(fresh, now - 59);
+        opts.ip_granted.insert(stale, now - 61);
+
+        assert!(opts.expire_ips(ttl, now));
+        assert!(opts.ips.contains_key(&fresh));
+        assert!(!opts.ips.contains_key(&stale));
+        assert!(!opts.ip_granted.contains_key(&stale), "and its grant time");
+        // nothing left to expire
+        assert!(!opts.expire_ips(ttl, now));
+    }
+
+    /// An auth file written before rauthy recorded grant times has entries with no age at all.
+    #[test]
+    fn an_address_with_no_grant_time_never_expires() {
+        let mut opts = AuthOptions::default();
+        let ancient: IpAddr = "10.0.0.1".parse().unwrap();
+        opts.ips.insert(ancient, vec!["alice".into()]);
+
+        assert!(!opts.expire_ips(Duration::from_secs(1), now_seconds()));
+        assert!(opts.ips.contains_key(&ancient));
+    }
+
+    #[test]
+    fn granting_an_address_stamps_it_once_and_forgetting_it_forgets_the_stamp() {
+        let mut opts = AuthOptions::default();
+        let ip: IpAddr = "10.0.0.1".parse().unwrap();
+
+        opts.add_ip_and_user(ip, Some(&"alice".into()));
+        let granted = opts.ip_granted[&ip];
+
+        // a second user on the same address does not restart its clock
+        opts.ip_granted.insert(ip, granted - 30);
+        opts.add_ip_and_user(ip, Some(&"bob".into()));
+        assert_eq!(opts.ip_granted[&ip], granted - 30);
+
+        opts.remove_ip(&ip);
+        assert!(!opts.ip_granted.contains_key(&ip));
+
+        opts.add_ip_and_user(ip, None);
+        opts.clear_ips();
+        assert!(opts.ip_granted.is_empty());
     }
 
     #[test]
