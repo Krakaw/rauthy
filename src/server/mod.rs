@@ -433,10 +433,10 @@ async fn auth(
         }
 
         if let Some(commands) = config.auth_options.commands.get(&user) {
+            // Started, not awaited. Waiting here would hold the config lock - and this runtime
+            // thread - for as long as the command takes, while nginx waits on the reply below.
             for command in commands {
-                log::debug!("Executing command {}", command);
-                let output = command.run();
-                log::trace!("Output results {:#?}", output);
+                command.spawn(&user);
             }
         }
     }

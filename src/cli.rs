@@ -322,7 +322,12 @@ pub fn command() -> Command {
                 .about("Add a command for a user")
                 .long_about(
                     "Manage shell commands run on every successful authentication for a user \
-                     (except IP-only auth). Adding a command with an existing -n name replaces it.",
+                     (except IP-only auth). Adding a command with an existing -n name replaces it.\n\
+                     \n\
+                     The command is run by `sh -c`, so quoting, pipes and redirection work as \
+                     written. Nothing waits for it and its output goes nowhere: the auth response \
+                     is sent regardless, and a command that fails or is still running after 30s \
+                     is reported in the log. Commands run as the user rauthy runs as.",
                 )
                 .after_help(
                     "Examples:\n  \
