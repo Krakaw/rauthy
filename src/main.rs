@@ -24,6 +24,9 @@ async fn main() -> Result<(), RauthyError> {
         Some(mutation) => deliver(&mut config, mutation).await,
         None => {
             config.load().await?;
+            // Before the server is up, so that the endpoints which change state are never served
+            // without a secret in front of them.
+            config.ensure_admin_token().await?;
             start(config).await
         }
     }
@@ -33,6 +36,9 @@ async fn main() -> Result<(), RauthyError> {
 /// writer of the auth file. With nothing listening there is no in-memory state to contradict, so
 /// editing the file directly is safe.
 async fn deliver(config: &mut Config, mutation: Mutation) -> Result<(), RauthyError> {
+    // Asked here as well as by the server, so that the answer is the same whether or not
+    // something is listening - a change refused by one is not a change accepted by the other.
+    mutation.validate().map_err(RauthyError::Config)?;
     match client::send(config.listen, config.admin_token.as_deref(), &mutation).await? {
         Delivery::Applied => log::info!("Server applied: {}", mutation),
         Delivery::NothingListening => {

@@ -18,7 +18,9 @@ LISTEN=127.0.0.1:3031
 
 # The service's own settings win, so this cannot drift from what the server is
 # actually running - and so ADMIN_TOKEN is read from the 0600 file the unit
-# points at rather than being pasted into this script.
+# points at rather than being pasted into this script. With no ADMIN_TOKEN set
+# anywhere the CLI falls back to $AUTH_FILE.admin, which is the secret rauthy
+# generated for itself - readable by the service user, which is who runs below.
 ENV_FILE=/etc/rauthy/rauthy.env
 if [ -r "$ENV_FILE" ]; then
   set -a

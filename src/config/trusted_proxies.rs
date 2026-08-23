@@ -55,6 +55,24 @@ impl TrustedProxies {
         self.0.iter().any(|net| net.contains(ip))
     }
 
+    /// How many addresses off this machine are trusted to say where they are forwarding from.
+    ///
+    /// Trusting a proxy means believing its account of who a request is from, and an address on
+    /// the allow list needs no credentials at all - so this number is the size of the population
+    /// that can simply assert its way in. Loopback is not counted: `127.0.0.0/8` is sixteen
+    /// million addresses and every one of them is this machine.
+    pub fn routable_breadth(&self) -> u128 {
+        self.0
+            .iter()
+            .filter(|net| !net.network().is_loopback())
+            .map(|net| {
+                let bits = u32::from(net.max_prefix_len() - net.prefix_len());
+                // `::/0` is more addresses than the count itself can hold.
+                1u128.checked_shl(bits).unwrap_or(u128::MAX)
+            })
+            .fold(0u128, u128::saturating_add)
+    }
+
     /// The address to hold this request against, or `None` when rauthy cannot tell.
     ///
     /// `None` is an answer, not a failure: it means this request has no address to match against
@@ -188,6 +206,25 @@ mod tests {
             resolve(&trusted, "127.0.0.1:5000", "8.8.8.8"),
             Some("127.0.0.1".to_string())
         );
+    }
+
+    /// The number an operator is really choosing when they paste a private range in here.
+    #[test]
+    fn breadth_counts_who_could_assert_their_way_in() {
+        let breadth = |raw: &str| TrustedProxies::parse(raw).unwrap().routable_breadth();
+
+        assert_eq!(TrustedProxies::loopback().routable_breadth(), 0);
+        assert_eq!(breadth("127.0.0.0/8, ::1"), 0);
+        assert_eq!(breadth(""), 0);
+        assert_eq!(breadth("172.31.240.1"), 1, "a single gateway");
+        assert_eq!(breadth("10.0.0.0/24"), 256);
+        // what the compose file used to ship
+        assert_eq!(
+            breadth("172.16.0.0/12,192.168.0.0/16,10.0.0.0/8"),
+            1_048_576 + 65_536 + 16_777_216
+        );
+        // and a count that cannot be held is still an answer, not an overflow
+        assert_eq!(breadth("::/0"), u128::MAX);
     }
 
     #[test]

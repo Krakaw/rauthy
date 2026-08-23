@@ -30,6 +30,15 @@ log = "0.4"
 clap = "4"
 # Lets TRUSTED_PROXIES name a whole network, which is what a docker bridge or a private subnet is.
 ipnet = "2"
+# A password is checked on the request path, so the cost of hashing one is a cost nginx waits
+# for. Argon2id at its default parameters is the point of the exercise - see auth_options.rs for
+# how that cost is kept off the runtime and off the config lock.
+argon2 = "0.5"
+# Bypass tokens are looked up *by value*: nothing in the request says which user is offering one,
+# so the stored form has to be something the offered token can be turned into directly.
+sha2 = "0.10"
+# For the admin secret rauthy generates when the operator has not set one.
+getrandom = "0.3"
 
 [dev-dependencies]
 # `warp::test` drives the real routing table in-process, so the tests exercise the same filter

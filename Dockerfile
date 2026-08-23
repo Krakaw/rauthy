@@ -21,7 +21,12 @@ COPY --from=builder /usr/src/rauthy/target/release/rauthy /usr/local/bin/rauthy
 USER rauthy
 WORKDIR /var/lib/rauthy
 ENV AUTH_FILE=/var/lib/rauthy/auth.json
+# The health endpoint gets a socket of its own, on loopback inside the container so that only the
+# healthcheck below can reach it. It cannot live on the port rauthy answers auth checks on:
+# nginx forwards the visitor's original path and reads any 2xx as "serve it", so a path that
+# answers 200 with no credentials is a path anybody can have on every site rauthy guards.
+ENV HEALTH_LISTEN=127.0.0.1:3032
 EXPOSE 3031
 HEALTHCHECK --interval=30s --timeout=10s --retries=3 \
-    CMD curl -f http://localhost:3031/status || exit 1
+    CMD curl -f http://127.0.0.1:3032/status || exit 1
 CMD ["rauthy"]

@@ -6,23 +6,41 @@ services:
       - LISTEN=0.0.0.0:3031
       - BASIC_AUTH_MESSAGE="Rauthy 🦖🛡️ says no!"
       - AUTH_FILE=/var/lib/rauthy/auth.json
-      # Rauthy sits behind nginx, and nginx's X-Forwarded-For is the only thing here that knows
-      # which client a request came from - inside a container every request arrives from docker's
-      # nat gateway, nginx included. So the gateway has to be trusted, or every client looks like
-      # one address and the first successful auth allow lists all of them.
+      # Inside a container every request arrives from the network's gateway - nginx included -
+      # so X-Forwarded-For is the only thing that knows which client a request came from, and
+      # the gateway has to be trusted for rauthy to read it.
       #
-      # This is safe only because the port below is bound to the host's loopback: the gateway is
-      # then reachable only by nginx on the host. Publish the port more widely and anything that
-      # can reach it inherits that trust, and can name its own address in X-Forwarded-For.
-      - TRUSTED_PROXIES=172.16.0.0/12,192.168.0.0/16,10.0.0.0/8
+      # One address, not a private range. Trusting a proxy means believing its account of who a
+      # request is from, and an address on the allow list needs no credentials at all - so this
+      # is the list of everything that can name itself and be let in. The `rauthy` network below
+      # fixes the subnet so that this stays one address rather than seventeen million.
+      - TRUSTED_PROXIES=172.31.240.1
+      # The health endpoint gets its own socket. It cannot share one with the auth check: rauthy
+      # answers an auth check on any path and nginx reads a 2xx as "serve it", so a path that
+      # answers 200 with no credentials is a path anyone can have on every site rauthy guards.
+      # Loopback inside the container, so only the healthcheck below can reach it.
+      - HEALTH_LISTEN=127.0.0.1:3032
       # How long an allow list entry lasts once granted. Unset, entries never expire.
       - IP_TTL=30d
+      # A bypass token in the last path segment. Set this to false unless something is using it:
+      # a credential in the path is a credential in every access log, browser history and
+      # Referer between here and the client.
+      #- ALLOW_PATH_TOKEN=false
+      # Unset, rauthy generates a secret for the admin endpoints and writes it to
+      # /var/lib/rauthy/auth.json.admin (0600). The cli reads it from there, so
+      # `docker compose exec api rauthy user -u alice -p ...` works with no configuration.
+      # Set it yourself only if something off this host has to reach those endpoints.
+      #- ADMIN_TOKEN=change-me
     ports:
       # Loopback only. Rauthy answers "is this request authorized" and nothing else needs to ask
-      # it - nginx on this host does, over loopback. Anything else that can reach this port is
-      # trusted by TRUSTED_PROXIES above to say where it is forwarding from. If nginx runs on
-      # another machine, publish this properly and narrow TRUSTED_PROXIES to that machine.
+      # it - nginx on this host does, over loopback. If nginx runs on another machine, publish
+      # this properly and set TRUSTED_PROXIES to that machine's address.
       - 127.0.0.1:3031:3031
+    networks:
+      # Named with a fixed subnet purely so TRUSTED_PROXIES above can be the gateway's address.
+      # On the default bridge that address is assigned at runtime, which is why this used to name
+      # the whole of RFC 1918 instead - and every container on the bridge with it.
+      rauthy:
     restart: unless-stopped
     volumes:
     # The image runs as a non-root `rauthy` user whose home this is. A volume that starts out
@@ -32,11 +50,21 @@ services:
     #   docker run --rm -v rauthy_config:/v debian:bookworm-slim \
     #     sh -c 'mv /v/auth.json /v/../auth.json 2>/dev/null; chown -R 999:999 /v'
     # then check the uid with `docker compose run --rm --entrypoint id api`.
+    #
+    # The first start after upgrading rewrites auth.json: passwords and bypass tokens used to be
+    # stored in a form that gave them straight back to anyone who read the file, and are hashed
+    # in place. Nobody has to re-enrol, but a backup of the old file is still a copy of every
+    # credential in it.
     - config:/var/lib/rauthy
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:3031/status"]
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:3032/status"]
       interval: 30s
       timeout: 10s
       retries: 3
+networks:
+  rauthy:
+    ipam:
+      config:
+        - subnet: 172.31.240.0/28
 volumes:
   config:

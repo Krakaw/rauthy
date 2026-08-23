@@ -1,7 +1,7 @@
 mod throttle;
 
 use crate::config::Config;
-use crate::config::auth_options::{Username, now_seconds};
+use crate::config::auth_options::{Username, now_seconds, verify_password};
 use crate::config::command::UserCommand;
 use crate::config::mutation::Mutation;
 use crate::error::RauthyError;
@@ -9,7 +9,8 @@ use crate::protocol::{ADMIN_HEADER, ADMIN_OK, MUTATE_PATH};
 use crate::server::AuthenticationType::{
     BasicAuth, BypassTokenHeader, BypassTokenPath, BypassTokenQuery, ClientIp, Unauthenticated,
 };
-use crate::server::throttle::Throttle;
+use crate::server::throttle::{Guess, Throttle};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use serde::Deserialize;
 use std::net::{IpAddr, SocketAddr};
@@ -138,6 +139,20 @@ impl Offered {
             .eq_ignore_ascii_case("basic")
             .then(|| credential.trim())
     }
+
+    /// Who the request says it is, and what it offers as their password.
+    ///
+    /// Rauthy used to compare the encoded credential against a stored copy of the same encoding,
+    /// which is why it never needed to decode one. A hashed password cannot be looked up by the
+    /// credential offered, so the request has to name whose password it is claiming - and basic
+    /// auth does. rfc 7617 puts them either side of the *first* colon: a password may contain
+    /// one, a username may not.
+    fn basic_login(&self) -> Option<(Username, String)> {
+        let decoded = STANDARD.decode(self.basic_credential()?).ok()?;
+        let decoded = String::from_utf8(decoded).ok()?;
+        let (username, password) = decoded.split_once(':')?;
+        Some((username.into(), password.to_string()))
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -208,49 +223,112 @@ fn header_value(raw: &str) -> Option<HeaderValue> {
 
 /// Guards the endpoints that change state: /reload, /mutate and POST /user.
 ///
-/// With an `ADMIN_TOKEN` configured a caller must present it in the `x-rauthy-admin` header.
-/// Without one, only clients on the loopback interface may use them.
+/// A caller must present the admin secret in the `x-rauthy-admin` header. There is no second way
+/// in. Rauthy used to accept any client on the loopback interface when no secret was configured,
+/// and a reverse proxy forwarding a visitor's original path *is* a loopback client - which is
+/// exactly what the readme's nginx config does, so that guard was reachable from the internet.
+/// Nothing distinguishes the cli's request from a visitor's at that level, so instead rauthy
+/// generates a secret for itself when the operator has not set one; see
+/// [`crate::config::Config::ensure_admin_token`].
 ///
 /// A caller that fails the guard is *rejected* rather than refused outright, so the request falls
-/// through to the ordinary auth route below. That matters behind a reverse proxy: nginx forwards
-/// the original request uri, so a visitor asking for `https://yoursite/reload` arrives here on
-/// that path. Rejecting means they get a normal auth decision instead of reaching the endpoint.
+/// through to the ordinary auth route below. That matters behind a reverse proxy: a visitor
+/// asking for `https://yoursite/reload` arrives here on that path, and rejecting means they get a
+/// normal auth decision instead of reaching the endpoint.
 fn admin_guard(
     admin_token: Option<String>,
 ) -> impl Filter<Extract = (), Error = Rejection> + Clone {
     warp::header::optional::<String>(ADMIN_HEADER)
+        .and(warp::header::optional::<String>("origin"))
         .and(warp::addr::remote())
-        .and_then(move |supplied: Option<String>, peer: Option<SocketAddr>| {
-            let admin_token = admin_token.clone();
-            async move {
-                let allowed = match &admin_token {
-                    Some(token) => supplied.is_some_and(|s| secret_eq(&s, token)),
-                    None => peer.is_some_and(|peer| peer.ip().is_loopback()),
-                };
-                if allowed {
-                    Ok(())
-                } else {
-                    log::debug!("Refusing an admin request from {:?}", peer);
-                    Err(warp::reject::not_found())
+        .and_then(
+            move |supplied: Option<String>, origin: Option<String>, peer: Option<SocketAddr>| {
+                let admin_token = admin_token.clone();
+                async move {
+                    let secret_matches = match (&admin_token, &supplied) {
+                        (Some(token), Some(supplied)) => secret_eq(supplied, token),
+                        // No secret to check against means these endpoints are closed, not open.
+                        _ => false,
+                    };
+                    // A browser attaches Origin to every cross origin request and cannot be
+                    // talked out of it; nothing that legitimately reaches here has one. The
+                    // secret above already stops a page on this machine from reaching these
+                    // endpoints - this stops it without the secret having to be the thing that
+                    // held.
+                    if secret_matches && origin.is_none() {
+                        Ok(())
+                    } else {
+                        log::debug!("Refusing an admin request from {:?}", peer);
+                        Err(warp::reject::not_found())
+                    }
                 }
+            },
+        )
+        .untuple_one()
+}
+
+/// Refuses an admin request that does not say it is sending json.
+///
+/// Not for the parser's sake - it is a cross site defence. A browser may send a cross origin POST
+/// without asking permission first only when the content type is one an html form could produce.
+/// Requiring json means it has to ask first, and rauthy answers no preflight.
+fn json_content_type() -> impl Filter<Extract = (), Error = Rejection> + Clone {
+    warp::header::<String>("content-type")
+        .and_then(|value: String| async move {
+            let mime = value
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if mime.eq_ignore_ascii_case("application/json") {
+                Ok(())
+            } else {
+                log::debug!("Refusing an admin request sent as {:?}", value);
+                Err(warp::reject::not_found())
             }
         })
         .untuple_one()
 }
 
+/// The health endpoint, on a socket of its own.
+///
+/// Never on the socket the auth check answers. Rauthy answers an auth check on *any* path and
+/// nginx reads a 2xx as "serve it", so a path that answers 200 with no credentials is a path
+/// anybody can have on every site rauthy guards - which `/status` was.
+fn health_routes() -> impl Filter<Extract = impl Reply, Error = Rejection> + Clone {
+    warp::path("status")
+        .and(warp::path::end())
+        .map(|| StatusCode::OK)
+}
+
 pub async fn start(config: Config) -> Result<(), RauthyError> {
     let listen = config.listen;
+    let health_listen = config.health_listen;
     log::info!("Starting Rauthy on: {:?}", listen);
     if config.admin_token.is_none() {
         log::warn!(
-            "ADMIN_TOKEN is not set, so /reload, /mutate and POST /user answer any client on the \
-             loopback interface - which includes a reverse proxy forwarding those paths from the \
-             internet. Set ADMIN_TOKEN to require the {} header instead.",
-            ADMIN_HEADER
+            "There is no admin secret, so /reload, /mutate and POST /user will refuse every \
+             request and the cli cannot reach this server. Set ADMIN_TOKEN, or set AUTH_FILE and \
+             let rauthy write one beside it."
+        );
+    }
+    if config.allow_path_token {
+        log::info!(
+            "A bypass token in the last path segment is read. Set ALLOW_PATH_TOKEN=false to close \
+             that channel - a credential in the path is a credential in every access log, browser \
+             history and Referer between here and the client."
         );
     }
 
-    warp::serve(routes(config)).run(listen).await;
+    let serve = warp::serve(routes(config)).run(listen);
+    match health_listen {
+        Some(address) => {
+            log::info!("Health endpoint on: {:?}", address);
+            tokio::join!(serve, warp::serve(health_routes()).run(address));
+        }
+        None => serve.await,
+    }
     Ok(())
 }
 
@@ -281,13 +359,10 @@ fn routes(config: Config) -> impl Filter<Extract = impl Reply, Error = Rejection
         });
 
     // Every named route ends its path. `warp::path` matches one *segment* and leaves the rest to
-    // whatever comes next, so without this `/status/private` is the status route - answering an
-    // unauthenticated `200`, which is precisely how nginx is told to serve a request. The admin
-    // routes end theirs for the same reason: `/reload/anything` should be an auth check, not a
-    // reload that happens to have trailing path on it.
-    let status_route = warp::path("status")
-        .and(warp::path::end())
-        .map(|| StatusCode::OK);
+    // whatever comes next, so without this `/reload/anything` would be a reload that happens to
+    // have trailing path on it rather than the auth check it looks like. Nothing here answers
+    // without credentials: the health endpoint that used to is on its own socket now, because the
+    // route below it matches anything and a `200` is how nginx is told to serve a request.
     let reload_route = warp::path("reload")
         .and(warp::path::end())
         .and(admin_guard(admin_token.clone()))
@@ -298,6 +373,7 @@ fn routes(config: Config) -> impl Filter<Extract = impl Reply, Error = Rejection
         .and(warp::path::end())
         .and(warp::post())
         .and(admin_guard(admin_token.clone()))
+        .and(json_content_type())
         .and(warp::body::content_length_limit(MAX_ADMIN_BODY))
         .and(warp::body::bytes())
         .and(config.clone())
@@ -307,6 +383,7 @@ fn routes(config: Config) -> impl Filter<Extract = impl Reply, Error = Rejection
         .and(warp::path::end())
         .and(warp::post())
         .and(admin_guard(admin_token))
+        .and(json_content_type())
         .and(warp::body::content_length_limit(MAX_ADMIN_BODY))
         .and(warp::body::bytes())
         .and(config.clone())
@@ -336,11 +413,7 @@ fn routes(config: Config) -> impl Filter<Extract = impl Reply, Error = Rejection
         .and(origin)
         .and(offered)
         .and_then(auth);
-    user_route
-        .or(mutate_route)
-        .or(reload_route)
-        .or(status_route)
-        .or(auth_route)
+    user_route.or(mutate_route).or(reload_route).or(auth_route)
 }
 
 /// What every admin handler answers with. Matches the auth route's `Response<String>`.
@@ -388,31 +461,18 @@ fn admin_reply(outcome: Result<StatusCode, AdminError>) -> AdminResponse {
         .expect("a status and a string body are always a valid response")
 }
 
-/// Refuses a change that registers a command when nothing but being on loopback guards the
-/// admin endpoints.
+/// Refuses a batch of changes before any of them is applied, so a request describing several
+/// edits never half happens.
 ///
-/// A loopback guard is satisfied by a reverse proxy forwarding a visitor's request, which is the
-/// deployment the readme describes - so without a shared secret these endpoints are reachable
-/// from the internet. That is bad enough for a password; a command turns it into running a
-/// process as whoever rauthy runs as. The cli hits this too, and has to: its request and an
-/// attacker's are the same request.
-fn commands_are_permitted(
-    mutations: &[Mutation],
-    admin_token: Option<&str>,
-) -> Result<(), AdminError> {
-    if admin_token.is_some()
-        || !mutations
-            .iter()
-            .any(|m| matches!(m, Mutation::AddCommand { .. }))
-    {
-        return Ok(());
+/// This replaces a check that refused to register a command while `ADMIN_TOKEN` was unset -
+/// registering one runs a process, and back then the only guard was being on loopback, which a
+/// reverse proxy forwarding a visitor satisfies. Every admin request now carries a secret, so
+/// there is no longer a caller to distinguish.
+fn permitted(mutations: &[Mutation]) -> Result<(), AdminError> {
+    for mutation in mutations {
+        mutation.validate().map_err(AdminError::BadRequest)?;
     }
-    Err(AdminError::BadRequest(
-        "Refusing to register a command while ADMIN_TOKEN is unset: the admin endpoints are then \
-         guarded only by being on loopback, which a reverse proxy forwarding a request satisfies. \
-         Set ADMIN_TOKEN, or stop the server and let the cli edit the auth file directly."
-            .to_string(),
-    ))
+    Ok(())
 }
 
 /// Parses an admin request body, so that a malformed one is answered as a 400 rather than
@@ -432,11 +492,8 @@ pub async fn reload_config(config: Arc<Mutex<Config>>) -> Result<StatusCode, Adm
 /// auth file, so the cli hands its edits here rather than editing the file underneath us.
 pub async fn mutate(body: Bytes, config: Arc<Mutex<Config>>) -> Result<StatusCode, AdminError> {
     let mutation: Mutation = parse_body(&body)?;
+    permitted(std::slice::from_ref(&mutation))?;
     let mut config = config.lock().await;
-    commands_are_permitted(
-        std::slice::from_ref(&mutation),
-        config.admin_token.as_deref(),
-    )?;
     log::info!("Applying change from the cli: {}", mutation);
     config.apply([mutation]).await?;
     Ok(ADMIN_OK)
@@ -445,9 +502,9 @@ pub async fn mutate(body: Bytes, config: Arc<Mutex<Config>>) -> Result<StatusCod
 pub async fn add_user(body: Bytes, config: Arc<Mutex<Config>>) -> Result<StatusCode, AdminError> {
     let user: AddUser = parse_body(&body)?;
     let mutations = user.mutations()?;
+    permitted(&mutations)?;
 
     let mut config = config.lock().await;
-    commands_are_permitted(&mutations, config.admin_token.as_deref())?;
     for mutation in &mutations {
         log::info!("{}", mutation);
     }
@@ -469,6 +526,93 @@ fn unauthorized(message: &str) -> Builder {
         builder = builder.header("WWW-Authenticate", realm);
     }
     builder
+}
+
+/// What the auth file had to say about this request.
+///
+/// Gathered under the config lock and then carried out of it, so that the one expensive check -
+/// argon2, on a password - runs with the lock released. Holding it across a hash that is slow on
+/// purpose would stop every other request on the site for as long as the hash takes, which is the
+/// thing the parameters were chosen to make true.
+struct Candidates {
+    message: String,
+    include_user_header: bool,
+    ip_allowed: bool,
+    /// The offered password and the hash to check it against, when the request named a user who
+    /// has one.
+    password: Option<PasswordAttempt>,
+    /// The first token channel that matched, in the order rauthy tries them.
+    token: Option<(AuthenticationType, Username)>,
+    /// Whether a path segment was actually checked against the token table. That, and not merely
+    /// having one, is what makes it a guess worth counting.
+    path_checked: bool,
+}
+
+struct PasswordAttempt {
+    username: Username,
+    offered: String,
+    stored: String,
+}
+
+impl Candidates {
+    fn gather(
+        config: &Config,
+        offered: &Offered,
+        client_ip: Option<IpAddr>,
+        counted_against: Option<IpAddr>,
+        throttle: &Throttle,
+    ) -> Self {
+        let ip_allowed = !config.ignore_ip
+            && client_ip.is_some_and(|ip| config.auth_options.ips.contains_key(&ip));
+
+        let password = offered.basic_login().and_then(|(username, offered)| {
+            config
+                .auth_options
+                .password_hash(&username)
+                .map(|stored| PasswordAttempt {
+                    username,
+                    offered,
+                    stored: stored.to_string(),
+                })
+        });
+
+        let matched = |token: &str| config.auth_options.check_token(token);
+        let token = offered
+            .query_token
+            .as_deref()
+            .and_then(matched)
+            .map(|user| (BypassTokenQuery, user))
+            .or_else(|| {
+                offered
+                    .header_token
+                    .as_deref()
+                    .and_then(matched)
+                    .map(|user| (BypassTokenHeader, user))
+            });
+
+        // The path is a candidate only where the operator has left that channel open and this
+        // address has not spent its budget on it. Spending it skips the check rather than
+        // refusing the request: a url that is not a token is the ordinary case, and it should
+        // cost the request that carries it nothing.
+        let path = offered.path_token();
+        let path_checked = config.allow_path_token
+            && !path.is_empty()
+            && counted_against.is_none_or(|ip| throttle.allows(ip, Guess::PathSegment));
+        let token = token.or_else(|| {
+            path_checked
+                .then(|| matched(path).map(|user| (BypassTokenPath, user)))
+                .flatten()
+        });
+
+        Self {
+            message: config.message.clone(),
+            include_user_header: config.include_user_header,
+            ip_allowed,
+            password,
+            token,
+            path_checked,
+        }
+    }
 }
 
 async fn auth(
@@ -499,85 +643,61 @@ async fn auth(
     let counted_against = origin.counted_against();
     let client_ip = *client_ip;
 
-    let mut config = config.lock().await;
+    let candidates = {
+        let mut config = config.lock().await;
 
-    if guessing
-        && let Some(ip) = counted_against
-        && !throttle.allows(ip)
-    {
-        log::warn!(
-            "Refusing to check credentials from {}: too many wrong ones",
-            ip
-        );
-        return Ok(unauthorized(&config.message)
-            .body(String::new())
-            .expect("a status and a string body are always a valid response"));
-    }
+        if guessing
+            && let Some(ip) = counted_against
+            && !throttle.allows(ip, Guess::Credential)
+        {
+            log::warn!(
+                "Refusing to check credentials from {}: too many wrong ones",
+                ip
+            );
+            return Ok(unauthorized(&config.message)
+                .body(String::new())
+                .expect("a status and a string body are always a valid response"));
+        }
 
-    // Before the allow list is consulted, so an entry that has run out is never the thing that
-    // authorizes a request - not even the one that notices it has run out.
-    if let Some(ttl) = config.ip_ttl
-        && config.auth_options.expire_ips(ttl, now_seconds())
-    {
-        config.write().await?;
-    }
+        // Before the allow list is consulted, so an entry that has run out is never the thing that
+        // authorizes a request - not even the one that notices it has run out.
+        if let Some(ttl) = config.ip_ttl
+            && config.auth_options.expire_ips(ttl, now_seconds())
+        {
+            config.write().await?;
+        }
+
+        Candidates::gather(&config, &offered, client_ip, counted_against, &throttle)
+    };
 
     let mut logged_in_user: Option<Username> = None;
     let mut authorized = Unauthenticated;
 
-    if authorized == Unauthenticated
-        && !config.ignore_ip
-        && let Some(client_ip) = client_ip
-    {
-        if config.auth_options.ips.contains_key(&client_ip) {
-            log::debug!("IP found, authorizing");
-            authorized = ClientIp;
-        } else {
-            log::debug!("IP not authorized");
-        }
+    if candidates.ip_allowed {
+        log::debug!("IP found, authorizing");
+        authorized = ClientIp;
     }
 
+    // Off the lock and off this runtime thread. A real user pays for this about once: the branch
+    // above decides every request they make after their address reaches the allow list below.
     if authorized == Unauthenticated
-        && let Some(credential) = offered.basic_credential()
+        && let Some(attempt) = candidates.password
     {
-        logged_in_user = config.auth_options.passwords.get(credential).cloned();
-        if logged_in_user.is_some() {
-            log::debug!("Found basic auth user {:?}", logged_in_user);
+        if verify_password(attempt.offered, attempt.stored).await {
+            log::debug!("Found basic auth user {:?}", attempt.username);
             authorized = BasicAuth;
+            logged_in_user = Some(attempt.username);
         } else {
             log::debug!("No basic auth user found.");
         }
     }
 
     if authorized == Unauthenticated
-        && let Some(token) = &offered.query_token
-        && let Some(user) = config.auth_options.check_token(token)
+        && let Some((channel, user)) = candidates.token
     {
-        authorized = BypassTokenQuery;
+        log::debug!("{} matched user: {:?}", channel.as_str(), user);
+        authorized = channel;
         logged_in_user = Some(user);
-        log::debug!("Query token matched user: {:?}", logged_in_user);
-    }
-
-    if authorized == Unauthenticated
-        && let Some(token) = &offered.header_token
-        && let Some(user) = config.auth_options.check_token(token)
-    {
-        authorized = BypassTokenHeader;
-        logged_in_user = Some(user);
-        log::debug!("Header token matched user: {:?}", logged_in_user);
-    }
-
-    if authorized == Unauthenticated
-        && let token = offered.path_token()
-        && !token.is_empty()
-    {
-        if let Some(user) = config.auth_options.check_token(token) {
-            authorized = BypassTokenPath;
-            logged_in_user = Some(user);
-            log::debug!("Path token matched user: {:?}", logged_in_user);
-        } else {
-            log::debug!("No tokens matched");
-        }
     }
 
     if authorized != Unauthenticated
@@ -585,6 +705,7 @@ async fn auth(
         && let Some(user) = logged_in_user.clone()
     {
         log::debug!("Found user {:?}", user);
+        let mut config = config.lock().await;
         // Only when it actually adds something: otherwise every request by an already known
         // user rewrites the whole auth file, on the auth path, holding the lock.
         if let Some(client_ip) = client_ip
@@ -610,8 +731,14 @@ async fn auth(
     if let Some(ip) = counted_against {
         match authorized {
             // A run of wrong guesses is a run only until one of them is right.
-            Unauthenticated if guessing => throttle.record_failure(ip),
-            Unauthenticated => {}
+            Unauthenticated => {
+                if guessing {
+                    throttle.record_failure(ip, Guess::Credential);
+                }
+                if candidates.path_checked {
+                    throttle.record_failure(ip, Guess::PathSegment);
+                }
+            }
             _ => throttle.record_success(ip),
         }
     }
@@ -619,7 +746,7 @@ async fn auth(
     let result = match authorized {
         Unauthenticated => {
             log::debug!("Invalid credentials or IP, requesting auth.");
-            unauthorized(&config.message)
+            unauthorized(&candidates.message)
         }
         _ => {
             let mut builder = Builder::new()
@@ -629,7 +756,7 @@ async fn auth(
                     "X-Rauthy-Auth-Type",
                     HeaderValue::from_static(authorized.as_str()),
                 );
-            if config.include_user_header
+            if candidates.include_user_header
                 && let Some(user) = logged_in_user
                 && let Some(user) = header_value(&user.to_string())
             {
@@ -651,13 +778,14 @@ mod tests {
     use crate::config::trusted_proxies::TrustedProxies;
 
     const ADMIN_TOKEN: &str = "admin-secret";
+    const TOKEN: &str = "s3cret-token-long-enough-to-keep";
 
     /// A server with one user, one token, and X-Rauthy-User turned on. `auth_file: None` so that
     /// nothing here writes to disk.
     fn test_config() -> Config {
         let mut auth_options = AuthOptions::default();
         auth_options.set_password(&"alice".into(), "hunter2");
-        auth_options.add_token("s3cret".to_string(), "alice".into());
+        auth_options.add_token(TOKEN.to_string(), "alice".into());
         Config {
             listen: "127.0.0.1:0".parse().unwrap(),
             message: "Rauthy says no!".to_string(),
@@ -666,16 +794,26 @@ mod tests {
             admin_token: Some(ADMIN_TOKEN.to_string()),
             include_user_header: true,
             ignore_ip: false,
+            allow_path_token: true,
+            health_listen: None,
             trusted_proxies: TrustedProxies::loopback(),
             ip_ttl: None,
         }
     }
 
+    /// An admin request as the cli makes one.
+    fn admin(path: &str, body: &str) -> warp::test::RequestBuilder {
+        warp::test::request()
+            .method("POST")
+            .path(path)
+            .header(ADMIN_HEADER, ADMIN_TOKEN)
+            .header("content-type", "application/json")
+            .body(body)
+    }
+
     /// `warp::path` matches a single segment and leaves the rest to the next filter, so a named
     /// route without `path::end` also owns everything *below* it - and the route below these is
-    /// the catch-all that answers `200` to an authorized caller. `/status` needs no credentials,
-    /// so before this was fixed `/status/anything` was an unauthenticated `200`, which is exactly
-    /// what tells nginx to serve the request.
+    /// the catch-all that answers `200` to an authorized caller.
     #[tokio::test]
     async fn a_named_route_does_not_own_the_paths_beneath_it() {
         let filter = routes(test_config());
@@ -687,13 +825,7 @@ mod tests {
                 .status()
         };
 
-        assert_eq!(status("/status").await, StatusCode::OK);
-        for below in [
-            "/status/private",
-            "/reload/private",
-            "/user/private",
-            "/mutate/private",
-        ] {
+        for below in ["/reload/private", "/user/private", "/mutate/private"] {
             assert_eq!(
                 status(below).await,
                 StatusCode::UNAUTHORIZED,
@@ -703,17 +835,37 @@ mod tests {
         }
     }
 
+    /// nginx forwards the visitor's original path and reads any 2xx as "serve it", so a path
+    /// rauthy answers without credentials is a path anybody can have on every site it guards.
+    /// `/status` was one. It lives on its own socket now, and on this one it is an auth check
+    /// like everything else.
+    #[tokio::test]
+    async fn the_health_endpoint_is_not_on_the_socket_that_answers_auth_checks() {
+        let unauthenticated = warp::test::request()
+            .remote_addr("203.0.113.9:5000".parse().unwrap())
+            .path("/status");
+
+        assert_eq!(
+            unauthenticated.reply(&routes(test_config())).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            warp::test::request()
+                .path("/status")
+                .reply(&health_routes())
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+
     /// A username is echoed back as X-Rauthy-User, so one that no header can carry used to panic
     /// the handler - on *every* request by that user, because the name was already in the auth
     /// file by then. Refused where it is created, and survived where it is used.
     #[tokio::test]
     async fn a_username_no_header_can_carry_is_refused_and_never_panics() {
         let filter = routes(test_config());
-        let created = warp::test::request()
-            .method("POST")
-            .path("/user")
-            .header(ADMIN_HEADER, ADMIN_TOKEN)
-            .body(r#"{"username":"ev\nil","password":"pw"}"#)
+        let created = admin("/user", r#"{"username":"ev\nil","password":"pw"}"#)
             .reply(&filter)
             .await;
         assert_eq!(created.status(), StatusCode::BAD_REQUEST);
@@ -729,9 +881,9 @@ mod tests {
         let mut config = test_config();
         config
             .auth_options
-            .add_token("poisoned".to_string(), "ev\nil".into());
+            .add_token("poisoned-token-long-enough".to_string(), "ev\nil".into());
         let answered = warp::test::request()
-            .path("/x?token=poisoned")
+            .path("/x?token=poisoned-token-long-enough")
             .reply(&routes(config))
             .await;
         assert_eq!(answered.status(), StatusCode::OK);
@@ -796,7 +948,57 @@ mod tests {
             assert_eq!(guess("wrong").await.status(), StatusCode::UNAUTHORIZED);
         }
         // the real token, now that the budget is spent
-        assert_eq!(guess("s3cret").await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(guess(TOKEN).await.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// The path was the one channel a token could be guessed at for free: it was excluded from
+    /// the throttle entirely, so a wrong guess there cost nothing and there was no number of them
+    /// that was too many.
+    #[tokio::test]
+    async fn a_path_segment_that_is_not_a_token_is_counted_too() {
+        let filter = routes(test_config());
+        let guess = |token: String| {
+            warp::test::request()
+                .remote_addr("203.0.113.9:5000".parse().unwrap())
+                .path(&format!("/private/{}", token))
+                .reply(&filter)
+        };
+
+        for n in 0..100 {
+            assert_eq!(
+                guess(format!("wrong-{}", n)).await.status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(
+            guess(TOKEN.to_string()).await.status(),
+            StatusCode::UNAUTHORIZED,
+            "the budget is spent, so the path is no longer read as a token"
+        );
+
+        // and spending it costs this address only that channel
+        let by_header = warp::test::request()
+            .remote_addr("203.0.113.9:5000".parse().unwrap())
+            .path("/private")
+            .header("x-bypass-token", TOKEN)
+            .reply(&filter)
+            .await;
+        assert_eq!(by_header.status(), StatusCode::OK);
+    }
+
+    /// The channel can be closed outright, which is the setting to reach for when nothing is
+    /// using it: a credential in the path is a credential in every log between here and the
+    /// client.
+    #[tokio::test]
+    async fn a_path_token_is_not_read_at_all_when_the_channel_is_closed() {
+        let mut config = test_config();
+        config.allow_path_token = false;
+
+        let reply = warp::test::request()
+            .path(&format!("/private/{}", TOKEN))
+            .reply(&routes(config))
+            .await;
+        assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
     }
 
     /// Every browser sends one of these before it has been asked for credentials, so counting
@@ -816,43 +1018,114 @@ mod tests {
         }
         let allowed = warp::test::request()
             .remote_addr("203.0.113.9:5000".parse().unwrap())
-            .path("/private?token=s3cret")
+            .path(&format!("/private?token={}", TOKEN))
             .reply(&filter)
             .await;
         assert_eq!(allowed.status(), StatusCode::OK);
     }
 
-    /// A loopback guard is satisfied by a proxy forwarding a visitor's request, so registering a
-    /// command that way is remote code execution wearing a reverse proxy.
+    /// A loopback guard is satisfied by a proxy forwarding a visitor's request, which is exactly
+    /// what the readme's nginx config does - so the admin endpoints were reachable from the
+    /// internet, and registering a command that way is remote code execution wearing a reverse
+    /// proxy. There is no longer any way in but the secret.
     #[tokio::test]
-    async fn a_command_is_not_registered_on_a_loopback_only_guard() {
+    async fn an_admin_request_without_the_secret_gets_an_auth_decision_instead() {
         let body = r#"{"username":"alice","command":{"command":"id"}}"#;
+        let filter = routes(test_config());
 
-        let mut open = test_config();
-        open.admin_token = None;
-        let refused = warp::test::request()
+        let from_loopback = warp::test::request()
             .method("POST")
             .path("/user")
+            .header("content-type", "application/json")
             .remote_addr("127.0.0.1:5000".parse().unwrap())
             .body(body)
+            .reply(&filter)
+            .await;
+        assert_eq!(from_loopback.status(), StatusCode::UNAUTHORIZED);
+
+        let wrong_secret = warp::test::request()
+            .method("POST")
+            .path("/user")
+            .header(ADMIN_HEADER, "not-the-secret")
+            .header("content-type", "application/json")
+            .remote_addr("127.0.0.1:5000".parse().unwrap())
+            .body(body)
+            .reply(&filter)
+            .await;
+        assert_eq!(wrong_secret.status(), StatusCode::UNAUTHORIZED);
+
+        // and with the secret it is allowed, command and all
+        assert_eq!(
+            admin("/user", body).reply(&filter).await.status(),
+            StatusCode::CREATED
+        );
+    }
+
+    /// With no secret configured and none generated there is nothing to check against, so the
+    /// endpoints are closed rather than open.
+    #[tokio::test]
+    async fn admin_endpoints_are_closed_when_there_is_no_secret_at_all() {
+        let mut open = test_config();
+        open.admin_token = None;
+
+        let reply = warp::test::request()
+            .path("/reload")
+            .remote_addr("127.0.0.1:5000".parse().unwrap())
             .reply(&routes(open))
             .await;
-        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
-        assert!(
-            String::from_utf8_lossy(refused.body()).contains("ADMIN_TOKEN"),
-            "{:?}",
-            refused.body()
-        );
+        assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+    }
 
-        // with a shared secret the caller is who they say they are, so it is allowed
-        let allowed = warp::test::request()
+    /// A page in a browser cannot set the admin header without asking permission first, and it
+    /// cannot help attaching Origin. Both are refused, so neither the secret nor its absence is
+    /// what a cross site request runs into.
+    #[tokio::test]
+    async fn an_admin_request_from_a_browser_is_refused_twice_over() {
+        let filter = routes(test_config());
+        let body = r#"{"username":"mallory","token":"a-token-long-enough-to-keep"}"#;
+
+        let cross_origin = admin("/user", body)
+            .header("origin", "https://example.com")
+            .reply(&filter)
+            .await;
+        assert_eq!(cross_origin.status(), StatusCode::UNAUTHORIZED);
+
+        // the content type a form could produce, which is the one a browser may send without
+        // asking first
+        let as_a_form = warp::test::request()
             .method("POST")
             .path("/user")
             .header(ADMIN_HEADER, ADMIN_TOKEN)
+            .header("content-type", "text/plain;charset=UTF-8")
             .body(body)
+            .reply(&filter)
+            .await;
+        assert_eq!(as_a_form.status(), StatusCode::UNAUTHORIZED);
+
+        // and json with a charset on it is still json
+        let with_a_charset = warp::test::request()
+            .method("POST")
+            .path("/user")
+            .header(ADMIN_HEADER, ADMIN_TOKEN)
+            .header("content-type", "application/json; charset=utf-8")
+            .body(body)
+            .reply(&filter)
+            .await;
+        assert_eq!(with_a_charset.status(), StatusCode::CREATED);
+    }
+
+    /// A token is guessed at rather than derived, so a short one is a short problem.
+    #[tokio::test]
+    async fn a_new_bypass_token_has_to_be_long_enough() {
+        let refused = admin("/user", r#"{"username":"alice","token":"s3cret"}"#)
             .reply(&routes(test_config()))
             .await;
-        assert_eq!(allowed.status(), StatusCode::CREATED);
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            String::from_utf8_lossy(refused.body()).contains("at least"),
+            "{:?}",
+            refused.body()
+        );
     }
 
     /// rfc 7617 makes the scheme case insensitive, and clients send `basic`. The old
@@ -873,46 +1146,113 @@ mod tests {
         assert_eq!(with("BASIC YWxpY2U6aHVudGVyMg==").await.status(), 200);
         assert_eq!(with("Bearer YWxpY2U6aHVudGVyMg==").await.status(), 401);
         assert_eq!(with("YWxpY2U6aHVudGVyMg==").await.status(), 401);
+        // base64("alice:wrong")
+        assert_eq!(with("Basic YWxpY2U6d3Jvbmc=").await.status(), 401);
+        // a user who does not exist, which must look the same as a wrong password
+        assert_eq!(with("Basic Ym9iOmh1bnRlcjI=").await.status(), 401);
+        // not base64 at all
+        assert_eq!(with("Basic !!!!").await.status(), 401);
+    }
+
+    /// A password may contain a colon and a username may not, so the *first* one separates them.
+    #[tokio::test]
+    async fn a_password_containing_a_colon_is_still_that_password() {
+        let mut config = test_config();
+        config.auth_options.set_password(&"alice".into(), "a:b:c");
+
+        // base64("alice:a:b:c")
+        let reply = warp::test::request()
+            .path("/private")
+            .header("authorization", "Basic YWxpY2U6YTpiOmM=")
+            .reply(&routes(config))
+            .await;
+        assert_eq!(reply.status(), StatusCode::OK);
     }
 
     /// `/a/token` and `/a/token/` are the same url to everyone but a naive split.
     #[tokio::test]
     async fn a_path_token_is_found_through_a_trailing_slash() {
         let filter = routes(test_config());
-        let at = |path: &'static str| warp::test::request().path(path).reply(&filter);
+        let at = |path: String| warp::test::request().path(&path).reply(&filter);
 
-        assert_eq!(at("/a/b/s3cret").await.status(), 200);
-        assert_eq!(at("/a/b/s3cret/").await.status(), 200);
-        assert_eq!(at("/a/b/s3cret//").await.status(), 200);
-        assert_eq!(at("/a/b/wrong/").await.status(), 401);
+        assert_eq!(at(format!("/a/b/{}", TOKEN)).await.status(), 200);
+        assert_eq!(at(format!("/a/b/{}/", TOKEN)).await.status(), 200);
+        assert_eq!(at(format!("/a/b/{}//", TOKEN)).await.status(), 200);
+        assert_eq!(at("/a/b/wrong/".to_string()).await.status(), 401);
     }
 
-    /// `body::bytes` buffers whatever arrives, and these endpoints answer any loopback client
-    /// when ADMIN_TOKEN is unset. The limit reads Content-Length, so an oversized body is
-    /// refused before any of it is held.
+    /// `body::bytes` buffers whatever arrives, and an oversized body should not be held at all.
     #[tokio::test]
     async fn an_admin_body_has_a_size_to_it() {
         let filter = routes(test_config());
-        let admin = |body: String| {
-            warp::test::request()
-                .method("POST")
-                .path("/user")
-                .header(ADMIN_HEADER, ADMIN_TOKEN)
-                .body(body)
-                .reply(&filter)
-        };
 
-        let ordinary = admin(r#"{"username":"alice","password":"pw"}"#.to_string()).await;
+        let ordinary = admin("/user", r#"{"username":"alice","password":"pw"}"#)
+            .reply(&filter)
+            .await;
         assert_eq!(ordinary.status(), StatusCode::CREATED);
 
         // 401 rather than 413: the limit rejects, and a rejected admin request falls through to
         // the auth route - the same reason a proxy-forwarded /user gets an auth decision.
-        let huge = admin(format!(
-            r#"{{"username":"{}"}}"#,
-            "a".repeat(MAX_ADMIN_BODY as usize)
-        ))
+        let huge = admin(
+            "/user",
+            &format!(
+                r#"{{"username":"{}"}}"#,
+                "a".repeat(MAX_ADMIN_BODY as usize)
+            ),
+        )
+        .reply(&filter)
         .await;
         assert_eq!(huge.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// Removing a password leaves every address it authorized still authorized, so revoking a
+    /// user has to reach the allow list or it does not revoke anything.
+    #[tokio::test]
+    async fn removing_a_user_shuts_the_door_they_left_open() {
+        let mut config = test_config();
+        let ip: IpAddr = "203.0.113.9".parse().unwrap();
+        config
+            .auth_options
+            .add_ip_and_user(ip, Some(&"alice".into()));
+        let filter = routes(config);
+
+        let from_their_address = || {
+            warp::test::request()
+                .remote_addr("203.0.113.9:5000".parse().unwrap())
+                .path("/private")
+                .reply(&filter)
+        };
+        assert_eq!(from_their_address().await.status(), StatusCode::OK);
+
+        let removed = admin("/mutate", r#"{"op":"remove_user","username":"alice"}"#)
+            .reply(&filter)
+            .await;
+        assert_eq!(removed.status(), ADMIN_OK);
+
+        assert_eq!(
+            from_their_address().await.status(),
+            StatusCode::UNAUTHORIZED,
+            "the address they allow listed goes with them"
+        );
+        assert_eq!(
+            warp::test::request()
+                .path(&format!("/private?token={}", TOKEN))
+                .reply(&filter)
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED,
+            "and so does their token"
+        );
+        assert_eq!(
+            warp::test::request()
+                .path("/private")
+                .header("authorization", "Basic YWxpY2U6aHVudGVyMg==")
+                .reply(&filter)
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED,
+            "and their password"
+        );
     }
 
     /// The allow list is the one credential a caller never presents, so it is the one that has
@@ -966,7 +1306,7 @@ mod tests {
     async fn an_authorized_reply_names_the_rule_that_matched() {
         let filter = routes(test_config());
         let reply = warp::test::request()
-            .path("/x?token=s3cret")
+            .path(&format!("/x?token={}", TOKEN))
             .reply(&filter)
             .await;
 

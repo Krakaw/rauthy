@@ -33,6 +33,8 @@ curl https://raw.githubusercontent.com/Krakaw/rauthy/main/.env.sample -o .env
 rauthy user -u username -p password
 # Add an optional command to be run on successful auth
 rauthy cmd -u username -c 'echo "my command"'
+# Remove a user: their password, tokens, commands and allow-listed IPs
+rauthy user -u username -D
 # Start the server
 ./rauthy
 ```
@@ -69,12 +71,22 @@ a container, set `TRUSTED_PROXIES` to the proxy's address or network; otherwise 
 arrives from that one address and the first successful auth allow-lists everyone behind it.
 
 Note that `$request_uri` forwards the visitor's original path, so a request for `/reload` arrives
-at Rauthy on that path. Set `ADMIN_TOKEN` whenever Rauthy sits behind a proxy: the admin endpoints
-(`/reload`, `/mutate`, `POST /user`) then require it in an `x-rauthy-admin` header, and a request
-without it is treated as an ordinary auth check. Without `ADMIN_TOKEN` they accept any client on
-the loopback interface, which includes the proxy — so registering a command (`rauthy cmd`, or the
-`command` field of `POST /user`) against a running server requires `ADMIN_TOKEN` regardless, since
-a command runs a process.
+at Rauthy on that path. The admin endpoints (`/reload`, `/mutate`, `POST /user`) always require a
+secret in an `x-rauthy-admin` header, refuse any request carrying an `Origin`, and require
+`Content-Type: application/json` on the two that take a body. A request that fails any of those is
+treated as an ordinary auth check.
+
+There is no loopback exemption, because a reverse proxy forwarding a visitor's request *is* a
+loopback client — which made those endpoints reachable from the internet. You do not have to
+configure anything for this: if `ADMIN_TOKEN` is unset, Rauthy generates a secret on first start
+and writes it to `$AUTH_FILE.admin` with mode `0600`. The CLI reads it from there, so
+`rauthy user -u alice -p ...` against a running server works as before. Set `ADMIN_TOKEN` yourself
+only when something off this host has to reach those endpoints.
+
+Rauthy no longer serves `GET /status` on `LISTEN`. It answered `200` with no credentials, and
+because nginx reads any 2xx as "serve it", `https://yoursite/status` was an unauthenticated way
+past the gate on every site Rauthy guarded. Set `HEALTH_LISTEN` to give the health endpoint a
+socket of its own — the Docker image binds it to `127.0.0.1:3032`.
 
 After a successful password or token auth, the client's IP is allow-listed and needs no
 credentials at all. Set `IP_TTL` (`30d`, `12h`, `90m`, `45s`, or seconds) so those entries expire
@@ -92,6 +104,27 @@ An address that offers ten credentials that don't work inside a minute stops hav
 credentials checked for a minute. Requests carrying no credentials aren't counted, so a browser's
 first unauthenticated request costs nothing.
 
+A path segment that matches no token has its own, much looser budget — a hundred a minute — because
+a URL that isn't a token is the ordinary case and a page full of assets is a hundred of them.
+It used to have no budget at all, which made the path the one channel a token could be guessed at
+for free. Spending it stops path tokens being read from that address for a minute and costs the
+request nothing else; a password or a header token still works. Set `ALLOW_PATH_TOKEN=false` to
+close the channel outright, which is worth doing unless something is using it — a credential in the
+path is a credential in every access log, browser history and `Referer` between Rauthy and the
+client.
+
+Passwords are stored as argon2id hashes and bypass tokens as SHA-256, so nothing that reads
+`auth.json` gets a working credential out of it. A file written by an older Rauthy stored passwords
+as `base64("user:pass")` and tokens verbatim; it is upgraded in place the first time this version
+reads it and nobody has to re-enrol, but **any backup or snapshot of the old file is still a copy of
+every password and token**. A new bypass token must be at least 24 characters: it's looked up by
+value and never expires, so its length is the only work a guesser has to do.
+
+`rauthy user -u alice -D` removes a user completely — password, tokens, commands, and the allow-list
+entries they hold. That last part is why it exists: an allow-listed address needs no credentials at
+all, so removing only the password leaves every address they ever logged in from still able to get
+in. An address added by hand with `rauthy ip -a` has no user on it and is left alone.
+
 ### Docker
 
 ```bash
@@ -105,10 +138,13 @@ directory — see the comment in `docker-compose.yml` if you are moving an exist
 
 Inside a container every request arrives from Docker's NAT gateway — nginx included — so
 `X-Forwarded-For` is the only thing that knows which client a request came from, and
-`docker-compose.yml` trusts the gateway so Rauthy reads it. That is safe only because the port is
-bound to `127.0.0.1`: nginx on the host can reach it and nothing else can. Publish the port more
-widely and anything that reaches it inherits that trust and can name its own address. If nginx
-runs on another machine, publish the port properly and narrow `TRUSTED_PROXIES` to that machine.
+`docker-compose.yml` trusts the gateway so Rauthy reads it. It names a network with a fixed subnet
+so that `TRUSTED_PROXIES` can be the gateway's single address; on the default bridge that address
+is assigned at runtime, which is why it used to name the whole of RFC 1918 — and every container on
+the bridge with it. Trusting a proxy means believing its account of who a request is from, and an
+allow-listed address needs no credentials, so that list is everything that can name itself and be
+let in. Rauthy warns at startup when it covers more than 256 addresses off this machine. If nginx
+runs on another machine, publish the port properly and set `TRUSTED_PROXIES` to that machine.
 
 ### systemd
 

@@ -44,23 +44,32 @@ Environment=RUST_LOG=info
 # How long an allow list entry lasts (30d, 12h, 90m, 45s, or seconds). Unset, entries never
 # expire - which means an address that changes hands keeps its access.
 #Environment=IP_TTL=30d
+# Where GET /status is served. Its own socket, never LISTEN - on LISTEN it would be a path that
+# answers 200 with no credentials, which is how nginx is told to serve a request.
+#Environment=HEALTH_LISTEN=127.0.0.1:3032
+# Whether the last path segment may be a bypass token. False unless something is using that form.
+#Environment=ALLOW_PATH_TOKEN=true
 # Whose X-Forwarded-For is believed; everyone else is judged by the address they connect from.
 # The default is loopback, which is right for a reverse proxy on this host. Set it if the proxy
 # is elsewhere, or its clients all share its address once one of them authenticates.
 #Environment=TRUSTED_PROXIES=127.0.0.0/8,::1
-# Set this if anything but a loopback client can reach LISTEN - a reverse proxy forwarding the
-# original request path counts. Keep it out of this world-readable unit; put it in the
-# EnvironmentFile below, mode 0600.
+# The admin endpoints require this in an x-rauthy-admin header, always - there is no loopback
+# exemption, because a reverse proxy forwarding the original request path is a loopback client.
+# Left unset, rauthy generates a secret on first start and writes it to
+# /var/lib/rauthy/auth.json.admin (0600), which is where the CLI reads it from; set one here only
+# if something off this host has to reach those endpoints, and then keep it out of this
+# world-readable unit by putting it in the EnvironmentFile below, mode 0600.
 #Environment=ADMIN_TOKEN=change-me
 EnvironmentFile=-/etc/rauthy/rauthy.env
 
 ExecStart=/usr/local/bin/rauthy
 # Re-reads AUTH_FILE without dropping connections, for hand-edits of the file; changes made with
-# the CLI need no reload. The URL must match LISTEN above. The header is ignored when ADMIN_TOKEN
-# is unset, and required when it is set. A wrong token falls through to an ordinary auth check,
-# which answers 200 - so this tests for the 204 that only a real reload returns, rather than
-# trusting `curl -f` and reporting a reload that never happened. %% is a literal % to systemd.
-ExecReload=/bin/sh -c 'test "$(curl -sS -o /dev/null -w %%{http_code} -H "x-rauthy-admin: $ADMIN_TOKEN" http://127.0.0.1:3031/reload)" = 204'
+# the CLI need no reload. The URL must match LISTEN above. The secret is whatever ADMIN_TOKEN says,
+# or the one rauthy generated for itself beside the auth file. A request without it falls through
+# to an ordinary auth check, which answers 200 - so this tests for the 204 that only a real reload
+# returns, rather than trusting `curl -f` and reporting a reload that never happened. %% is a
+# literal % to systemd.
+ExecReload=/bin/sh -c 'token="${ADMIN_TOKEN:-$(cat /var/lib/rauthy/auth.json.admin)}"; test "$(curl -sS -o /dev/null -w %%{http_code} -H "x-rauthy-admin: $token" http://127.0.0.1:3031/reload)" = 204'
 
 Restart=on-failure
 RestartSec=5s

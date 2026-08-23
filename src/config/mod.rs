@@ -7,6 +7,7 @@ use crate::config::auth_options::AuthOptions;
 use crate::config::mutation::Mutation;
 use crate::config::trusted_proxies::TrustedProxies;
 use crate::error::RauthyError;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hyper::header::HeaderValue;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
@@ -21,11 +22,23 @@ pub struct Config {
     pub message: String,
     pub auth_file: Option<String>,
     pub auth_options: AuthOptions,
-    /// Shared secret required by the admin endpoints. Without one they answer only clients on
-    /// the loopback interface.
+    /// Shared secret required by the admin endpoints, without exception. `None` means they are
+    /// not served at all - see [`Config::ensure_admin_token`].
     pub admin_token: Option<String>,
     pub include_user_header: bool,
     pub ignore_ip: bool,
+    /// Whether the last path segment may be a bypass token.
+    ///
+    /// On by default, because turning it off silently would take away a way in that people are
+    /// using. Off is the safer setting and the readme says so: a credential in the path is a
+    /// credential in every access log, browser history and `Referer` between here and the client.
+    pub allow_path_token: bool,
+    /// Where the health endpoint is served, if anywhere.
+    ///
+    /// Its own socket, because `/status` cannot share one with the auth check. Rauthy answers an
+    /// auth check on *any* path, and nginx reads a 2xx as "serve it" - so a path that answers 200
+    /// with no credentials is a path anyone can have on every site rauthy guards.
+    pub health_listen: Option<SocketAddr>,
     /// Whose `X-Forwarded-For` rauthy reads. Nobody else's claim about their own address counts.
     pub trusted_proxies: TrustedProxies,
     /// How long an allow list entry lasts. `None` - the default - is for ever.
@@ -57,15 +70,31 @@ impl Config {
         }
         let auth_file = dotenvy::var("AUTH_FILE").ok();
         // An empty value is treated as unset, so that ADMIN_TOKEN= cannot become an empty secret
-        // that any client can present.
-        let admin_token = dotenvy::var("ADMIN_TOKEN").ok().filter(|t| !t.is_empty());
+        // that any client can present. Unset, the one rauthy generated for itself is read from
+        // beside the auth file - which is how the cli reaches a running server with no
+        // configuration at all, and how nothing that is not on this host reaches it ever.
+        let admin_token = match dotenvy::var("ADMIN_TOKEN").ok().filter(|t| !t.is_empty()) {
+            Some(token) => Some(token),
+            None => read_admin_token(admin_token_path(auth_file.as_deref()).as_deref()).await,
+        };
         let include_user_header = flag("INCLUDE_USER_HEADER")?;
         let ignore_ip = flag("IGNORE_IP")?;
+        let allow_path_token = flag_or("ALLOW_PATH_TOKEN", true)?;
+        let health_listen = match dotenvy::var("HEALTH_LISTEN") {
+            Ok(raw) if !raw.trim().is_empty() => Some(raw.trim().parse().map_err(|e| {
+                RauthyError::Config(format!("Invalid HEALTH_LISTEN address {:?}: {}", raw, e))
+            })?),
+            _ => None,
+        };
         // Loopback by default: a reverse proxy on the same host is the deployment the readme
         // describes, and it is the only one where believing a forwarding header is not simply
         // taking the word of whoever sent the request.
         let trusted_proxies = match dotenvy::var("TRUSTED_PROXIES") {
-            Ok(raw) => TrustedProxies::parse(&raw)?,
+            Ok(raw) => {
+                let parsed = TrustedProxies::parse(&raw)?;
+                warn_if_broad(&parsed, listen);
+                parsed
+            }
             Err(_) => {
                 // Worth saying out loud, because getting this wrong is quiet. Anything in front
                 // of rauthy that is not on loopback - a proxy on another host, docker's nat -
@@ -111,6 +140,8 @@ impl Config {
             admin_token,
             include_user_header,
             ignore_ip,
+            allow_path_token,
+            health_listen,
             trusted_proxies,
             ip_ttl,
         })
@@ -125,8 +156,13 @@ impl Config {
         let Some(path) = self.auth_file.clone() else {
             return Ok(());
         };
-        if let Some(auth_options) = read_auth_file(&path).await? {
+        if let Some((auth_options, migrated)) = read_auth_file(&path).await? {
             self.auth_options = auth_options;
+            // Straight away, so the cleartext the old file held stops existing at the first
+            // opportunity rather than at whatever later moment happens to cause a write.
+            if migrated {
+                self.write().await?;
+            }
         }
         Ok(())
     }
@@ -142,10 +178,13 @@ impl Config {
                 "No AUTH_FILE configured, nothing to reload".to_string(),
             ));
         };
-        let Some(auth_options) = read_auth_file(&path).await? else {
+        let Some((auth_options, migrated)) = read_auth_file(&path).await? else {
             return Err(RauthyError::Config(format!("{} does not exist", path)));
         };
         self.auth_options = auth_options;
+        if migrated {
+            self.write().await?;
+        }
         Ok(())
     }
 
@@ -162,6 +201,44 @@ impl Config {
             mutation.apply(&mut self.auth_options);
         }
         self.write().await
+    }
+
+    /// Makes sure there is a secret guarding the admin endpoints, generating one if there is not.
+    ///
+    /// Rauthy used to fall back to "the peer is on loopback" here. A reverse proxy forwarding a
+    /// visitor's original path *is* a loopback peer, and forwarding the original path is exactly
+    /// what the readme's nginx config does - so that guard was open to the internet, and
+    /// `/reload` with it. There is no version of that fallback which distinguishes the cli from a
+    /// visitor, so it is gone.
+    ///
+    /// Generating one rather than demanding the operator set one is what keeps `rauthy user -u
+    /// alice -p ...` working against a running server with no configuration: the cli runs on this
+    /// host, as this user, beside this file, and reads it. Nothing off the host can.
+    pub async fn ensure_admin_token(&mut self) -> Result<(), RauthyError> {
+        if self.admin_token.is_some() {
+            return Ok(());
+        }
+        let Some(path) = admin_token_path(self.auth_file.as_deref()) else {
+            log::warn!(
+                "Neither ADMIN_TOKEN nor AUTH_FILE is set, so there is nowhere to keep a generated \
+                 secret: /reload, /mutate and POST /user will refuse every request, and the cli \
+                 cannot reach this server. Set one of the two."
+            );
+            return Ok(());
+        };
+
+        let token = generate_admin_token()?;
+        write_private(&path, &token)
+            .await
+            .map_err(|e| RauthyError::Config(format!("Error writing to {}: {}", path, e)))?;
+        log::info!(
+            "ADMIN_TOKEN is not set, so a random one was generated and written to {} (0600). The \
+             cli reads it from there; set ADMIN_TOKEN yourself if something off this host needs to \
+             reach the admin endpoints.",
+            path
+        );
+        self.admin_token = Some(token);
+        Ok(())
     }
 
     pub async fn write(&self) -> Result<(), RauthyError> {
@@ -213,6 +290,53 @@ async fn write_private(path: &str, contents: &str) -> std::io::Result<()> {
     file.sync_all().await
 }
 
+/// Where the generated admin secret lives: beside the auth file, which is already the one place
+/// rauthy is expected to be able to write and nobody else is expected to be able to read.
+fn admin_token_path(auth_file: Option<&str>) -> Option<String> {
+    auth_file.map(|path| format!("{}.admin", path))
+}
+
+/// The secret rauthy generated for itself last time, if it is still there and still readable.
+///
+/// Best effort on purpose: every reason this fails ends the same way, with rauthy generating a
+/// new one and writing it over the old. A cli that cannot read it gets an unauthorized answer
+/// from the server, which names the file.
+async fn read_admin_token(path: Option<&str>) -> Option<String> {
+    let contents = tokio::fs::read_to_string(path?).await.ok()?;
+    Some(contents.trim().to_string()).filter(|token| !token.is_empty())
+}
+
+/// 32 bytes from the operating system, in a form a header can carry.
+fn generate_admin_token() -> Result<String, RauthyError> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| RauthyError::Config(format!("Could not generate an admin token: {}", e)))?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+/// How many addresses may be trusted to name their own client before it is worth saying so.
+///
+/// A proxy is a host, or a handful of them. A number much past that is a *network*, and every
+/// address on it can put itself on the allow list by asserting an X-Forwarded-For - which is
+/// what pasting a private range in here quietly buys.
+const BROAD_TRUST: u128 = 256;
+
+fn warn_if_broad(trusted: &TrustedProxies, listen: SocketAddr) {
+    let breadth = trusted.routable_breadth();
+    if breadth <= BROAD_TRUST || listen.ip().is_loopback() {
+        return;
+    }
+    log::warn!(
+        "TRUSTED_PROXIES covers {} addresses off this machine, and rauthy is listening on {}. \
+         Every one of them is believed when it says which client it is forwarding for, and an \
+         address on the allow list needs no credentials - so anything that can reach {} can name \
+         itself and be let in. Name the proxy, not the network it sits on.",
+        breadth,
+        listen,
+        listen
+    );
+}
+
 /// A duration written the way a person writes one: `30d`, `12h`, `90m`, `45s`, or a bare number
 /// of seconds. `None` when it is not one, or when it is zero - zero would mean an allow list
 /// entry that expires before it can be used, and the way to ask for no allow list is IGNORE_IP.
@@ -235,8 +359,14 @@ fn parse_duration(raw: &str) -> Option<Duration> {
 /// `IGNORE_IP=1` both used to read as "off", which for a setting whose whole job is to turn off
 /// an authorization rule is a misconfiguration that says nothing and does the opposite.
 fn flag(name: &str) -> Result<bool, RauthyError> {
+    flag_or(name, false)
+}
+
+/// The same, for a setting whose unset value is not `false`.
+fn flag_or(name: &str, default: bool) -> Result<bool, RauthyError> {
     match dotenvy::var(name) {
-        Err(_) => Ok(false),
+        Err(_) => Ok(default),
+        Ok(raw) if raw.trim().is_empty() => Ok(default),
         Ok(raw) => raw.trim().parse().map_err(|_| {
             RauthyError::Config(format!("{} must be true or false, not {:?}", name, raw))
         }),
@@ -267,7 +397,10 @@ fn warn_about_domains(path: &str, contents: &str) {
 }
 
 /// Reads and parses the auth file. `Ok(None)` means it does not exist yet.
-async fn read_auth_file(path: &str) -> Result<Option<AuthOptions>, RauthyError> {
+///
+/// The bool alongside the options is whether credentials stored in the clear were upgraded on the
+/// way through, which the caller turns into a write.
+async fn read_auth_file(path: &str) -> Result<Option<(AuthOptions, bool)>, RauthyError> {
     match tokio::fs::read_to_string(path).await {
         Ok(contents) => {
             warn_about_domains(path, &contents);

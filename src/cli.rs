@@ -1,4 +1,4 @@
-use crate::config::auth_options::Username;
+use crate::config::auth_options::{MIN_TOKEN_LENGTH, Username};
 use crate::config::command::UserCommand;
 use crate::config::mutation::Mutation;
 use clap::builder::NonEmptyStringValueParser;
@@ -24,13 +24,17 @@ pub fn mutation_from(matches: &ArgMatches) -> Option<Mutation> {
 }
 
 fn user_mutation(matches: &ArgMatches) -> Mutation {
-    // clap requires both.
+    // The spec requires a username either way, and a password unless --delete was given.
+    let username: Username = matches
+        .get_one::<String>("username")
+        .unwrap()
+        .clone()
+        .into();
+    if matches.get_flag("delete") {
+        return Mutation::RemoveUser { username };
+    }
     Mutation::SetPassword {
-        username: matches
-            .get_one::<String>("username")
-            .unwrap()
-            .clone()
-            .into(),
+        username,
         password: matches.get_one::<String>("password").unwrap().clone(),
     }
 }
@@ -112,6 +116,21 @@ fn username_value(raw: &str) -> Result<String, String> {
     Ok(name.to_string())
 }
 
+/// A new bypass token, refused if it is short enough to be guessed at.
+///
+/// Checked by the argument spec so the refusal is a usage error naming the length, rather than a
+/// change that travels to the server and comes back as a 400.
+fn token_value(raw: &str) -> Result<String, String> {
+    if raw.chars().count() < MIN_TOKEN_LENGTH {
+        return Err(format!(
+            "a bypass token must be at least {} characters - it is looked up by value and never \
+             expires, so its length is the only work a guesser has to do",
+            MIN_TOKEN_LENGTH
+        ));
+    }
+    Ok(raw.to_string())
+}
+
 /// The full argument spec. Kept separate from `get_matches` so tests can parse
 /// argument lists through the real definition.
 pub fn command() -> Command {
@@ -142,41 +161,56 @@ pub fn command() -> Command {
                IP_TTL              How long an allow list entry lasts, as 30d/12h/90m/45s or \
                                    a number of seconds. Unset, entries never expire\n  \
                ADMIN_TOKEN         Secret required by the admin endpoints, sent as the \
-                                   x-rauthy-admin header. Unset, they answer loopback \
-                                   clients only\n  \
+                                   x-rauthy-admin header. Unset, rauthy generates one and \
+                                   writes it to $AUTH_FILE.admin (0600), which is where the \
+                                   cli reads it from\n  \
+               ALLOW_PATH_TOKEN    Read a bypass token from the last path segment \
+                                   [default: true]\n  \
+               HEALTH_LISTEN       Address to serve GET /status on. Its own socket, never \
+                                   $LISTEN. Unset, there is no health endpoint\n  \
                TRUSTED_PROXIES     Comma separated addresses and cidr blocks whose \
                                    X-Forwarded-For is read. Everyone else is judged by the \
                                    address they connect from [default: 127.0.0.0/8, ::1]\n  \
                RUST_LOG            Log level: error|warn|info|debug|trace [default: info]\n\
              \n\
              ENDPOINTS:\n  \
-               GET /status         Health check, always 200\n  \
+               GET /status         Health check, always 200 - on $HEALTH_LISTEN only, never \
+                                   on $LISTEN, because on $LISTEN it would be a path anyone \
+                                   could have on every site rauthy guards\n  \
                GET /reload         Re-read AUTH_FILE from disk, for hand-edits (admin)\n  \
                POST /mutate        Apply one change from the cli (admin)\n  \
                POST /user          Add a user as JSON: {username, password?, token?, \
-                                   command?}; 201 on success (admin)\n  \
+                                   command?}; 201 on success (admin). Content-Type must be \
+                                   application/json\n  \
                GET /*              Everything else is an auth check: 200 if authorized, else 401\n\
              \n\
-             The endpoints marked (admin) need ADMIN_TOKEN when it is set, and answer only \
-             loopback clients when it is not. A caller that fails the admin check falls through \
-             to an ordinary auth check, so a visitor who asks a proxy in front of rauthy for \
-             /reload gets an auth decision rather than a reload - which is why /reload and \
-             /mutate answer 204 rather than 200, so a caller can tell the two apart.\n\
+             The endpoints marked (admin) require the admin secret in an x-rauthy-admin header, \
+             always, and refuse any request carrying an Origin header. There is no loopback \
+             exemption: a reverse proxy forwarding a visitor's original path is a loopback \
+             client, so that exemption was reachable from the internet. A caller that fails the \
+             check falls through to an ordinary auth check, so a visitor who asks a proxy in \
+             front of rauthy for /reload gets an auth decision rather than a reload - which is \
+             why /reload and /mutate answer 204 rather than 200, so a caller can tell the two \
+             apart.\n\
              \n\
              Auth responses always carry X-Rauthy-Authenticated (True/False); a 200 also carries \
              X-Rauthy-Auth-Type naming which rule matched.\n\
              \n\
              An address that offers ten credentials that do not work inside a minute has its \
-             credentials ignored for a minute. Requests carrying no credentials do not count, \
-             and neither does a token in the path segment - it cannot be told apart from an \
-             ordinary path.\n\
+             credentials ignored for a minute. Requests carrying no credentials do not count. A \
+             path segment that matches no token has its own, much looser budget - a hundred a \
+             minute - because a url that is not a token is the ordinary case and a page full of \
+             assets is a hundred of them; spending it stops path tokens being read from that \
+             address for a minute and costs the request nothing else. Set ALLOW_PATH_TOKEN=false \
+             to close that channel outright.\n\
              \n\
              AUTHORIZATION (first match wins):\n  \
                1. Client IP is on the allow list (see `ip`), unless IGNORE_IP=true\n  \
                2. Basic auth via the Authorization header (see `user`)\n  \
                3. Bypass token as ?token=<token> (see `bypass`)\n  \
                4. Bypass token in the x-bypass-token header\n  \
-               5. Bypass token as the last path segment, e.g. /foo/bar/<token>\n\
+               5. Bypass token as the last path segment, e.g. /foo/bar/<token>, unless \
+                  ALLOW_PATH_TOKEN=false\n\
              \n\
              The client IP is the address the request arrives from, unless that address is in \
              TRUSTED_PROXIES - then it is taken from X-Forwarded-For, reading from the right, \
@@ -196,24 +230,53 @@ pub fn command() -> Command {
         )
         .subcommand(
             Command::new("user")
-                .about("Add basic auth users")
+                .about("Add or remove basic auth users")
                 .long_about(
-                    "Add or replace a basic auth user. Any existing passwords for the username \
-                     are removed first, so a user has exactly one password.",
+                    "Add, replace or remove a basic auth user. Adding replaces any password the \
+                     username already had, so a user has exactly one.\n\
+                     \n\
+                     Passwords are stored as argon2id hashes, so nothing that reads the auth file \
+                     gets a password out of it. An auth file written by an older rauthy stored \
+                     them in a form that decoded straight back to the password; it is upgraded in \
+                     place the first time this rauthy reads it, and nobody has to re-enrol - but \
+                     any backup of the old file is still a copy of every password.\n\
+                     \n\
+                     -D removes the user entirely: their password, their bypass tokens, their \
+                     commands, and the allow list entries they hold. That last part is the reason \
+                     it exists - an address allow listed by a user needs no credentials at all, \
+                     so removing only the password leaves every address they ever logged in from \
+                     still able to get in. An address added by hand with `rauthy ip -a` has no \
+                     user on it and is left alone.",
                 )
-                .after_help("Example:\n  rauthy user -u alice -p hunter2")
+                .after_help(
+                    "Examples:\n  \
+                       rauthy user -u alice -p hunter2\n  \
+                       rauthy user -u alice -D",
+                )
+                .group(
+                    ArgGroup::new("action")
+                        .args(["password", "delete"])
+                        .required(true),
+                )
                 .arg(
                     Arg::new("username")
                         .short('u')
                         .required(true)
                         .value_parser(username_value)
-                        .help("Adds a username for basic auth"),
+                        .help("The username to add or remove"),
                 )
                 .arg(
                     Arg::new("password")
                         .short('p')
-                        .required(true)
                         .help("Adds a password for basic auth"),
+                )
+                .arg(
+                    Arg::new("delete")
+                        .short('D')
+                        .action(ArgAction::SetTrue)
+                        .help(
+                            "Removes the user: password, tokens, commands and their allow listed ips",
+                        ),
                 ),
         )
         .subcommand(
@@ -226,8 +289,8 @@ pub fn command() -> Command {
                 )
                 .after_help(
                     "Examples:\n  \
-                       rauthy bypass -u alice -a s3cret-token\n  \
-                       rauthy bypass -r s3cret-token\n  \
+                       rauthy bypass -u alice -a $(openssl rand -hex 16)\n  \
+                       rauthy bypass -r s3cret-token-that-was-long-enough\n  \
                        rauthy bypass -c\n\
                      \n\
                      Using it:\n  \
@@ -250,7 +313,7 @@ pub fn command() -> Command {
                 .arg(
                     Arg::new("add-token")
                         .short('a')
-                        .value_parser(NonEmptyStringValueParser::new())
+                        .value_parser(token_value)
                         .help("Adds a bypass token, usable as ?token=, x-bypass-token, or a path suffix"),
                 )
                 .arg(
@@ -278,10 +341,11 @@ pub fn command() -> Command {
                      is sent regardless, and a command that fails or is still running after 30s \
                      is reported in the log. Commands run as the user rauthy runs as.\n\
                      \n\
-                     Because of that, a running server refuses to register one unless ADMIN_TOKEN \
-                     is set: without it the admin endpoints are guarded only by being on \
-                     loopback, which a reverse proxy forwarding a request satisfies. Set \
-                     ADMIN_TOKEN, or stop the server so the cli edits the auth file directly.",
+                     Because of that, whoever can register one can run a process as the rauthy \
+                     user. Registering against a running server therefore goes through the admin \
+                     endpoints, which require the admin secret - the cli reads it from \
+                     $AUTH_FILE.admin when ADMIN_TOKEN is unset, so this works on the host and \
+                     nowhere else.",
                 )
                 .after_help(
                     "Examples:\n  \
@@ -377,6 +441,8 @@ pub fn command() -> Command {
 mod tests {
     use super::*;
 
+    const LONG_ENOUGH: &str = "a-bypass-token-long-enough";
+
     fn mutation(args: &[&str]) -> Option<Mutation> {
         let matches = command()
             .try_get_matches_from(args)
@@ -397,12 +463,12 @@ mod tests {
                 "set password for alice",
             ),
             (
-                vec!["rauthy", "bypass", "-u", "alice", "-a", "tok"],
+                vec!["rauthy", "bypass", "-u", "alice", "-a", LONG_ENOUGH],
                 "add a bypass token for alice", // never the token: this is logged at info
             ),
             (
                 vec!["rauthy", "bypass", "-r", "tok"],
-                "remove a bypass token",
+                "remove a bypass token", // no length to meet: a short one is what you'd remove
             ),
             (vec!["rauthy", "bypass", "-c"], "clear all bypass tokens"),
             (
@@ -420,6 +486,10 @@ mod tests {
                 "set password for alice", // trimmed, as POST /user trims
             ),
             (vec!["rauthy", "ip", "-C"], "clear all allowed ips"),
+            (
+                vec!["rauthy", "user", "-u", "alice", "-D"],
+                "remove user alice",
+            ),
         ];
 
         for (args, expected) in cases {
@@ -441,14 +511,28 @@ mod tests {
         // exactly one action per subcommand
         assert!(rejected(&["rauthy", "bypass", "-u", "alice"]));
         assert!(rejected(&["rauthy", "ip"]));
+        assert!(rejected(&["rauthy", "user", "-u", "alice"]));
         // values are parsed and validated by the spec
         assert!(rejected(&["rauthy", "ip", "-a", "not-an-ip"]));
         assert!(rejected(&["rauthy", "bypass", "-r", ""]));
         assert!(rejected(&["rauthy", "bypass", "-u", "alice", "-a", ""]));
+        // a token short enough to be worth guessing at
+        assert!(rejected(&[
+            "rauthy", "bypass", "-u", "alice", "-a", "s3cret"
+        ]));
+        assert!(mutation(&["rauthy", "bypass", "-u", "alice", "-a", LONG_ENOUGH]).is_some());
         // a username the server could not echo back as X-Rauthy-User
         assert!(rejected(&["rauthy", "user", "-u", "ev\nil", "-p", "pw"]));
         assert!(rejected(&["rauthy", "user", "-u", "  ", "-p", "pw"]));
-        assert!(rejected(&["rauthy", "bypass", "-u", "ev\nil", "-a", "tok"]));
+        assert!(rejected(&["rauthy", "user", "-u", "ev\nil", "-D"]));
+        assert!(rejected(&[
+            "rauthy",
+            "bypass",
+            "-u",
+            "ev\nil",
+            "-a",
+            LONG_ENOUGH
+        ]));
         assert!(rejected(&["rauthy", "cmd", "-u", "ev\nil", "-c", "echo"]));
         assert!(rejected(&[
             "rauthy", "ip", "-a", "10.0.0.1", "-u", "ev\nil"
