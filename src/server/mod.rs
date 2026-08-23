@@ -5,7 +5,8 @@ use crate::config::mutation::Mutation;
 use crate::error::RauthyError;
 use crate::protocol::{ADMIN_HEADER, ADMIN_OK, MUTATE_PATH};
 use crate::server::AuthenticationType::{
-    BasicAuth, BypassTokenHeader, BypassTokenPath, BypassTokenQuery, ClientIp, Unauthenticated,
+    BasicAuth, BypassTokenHeader, BypassTokenPath, BypassTokenQuery, ClientIp, DomainRegex,
+    Unauthenticated,
 };
 use bytes::Bytes;
 use serde::Deserialize;
@@ -37,6 +38,12 @@ impl AddUser {
             return Err(AdminError::BadRequest(
                 "The request has no username".to_string(),
             ));
+        }
+        if !Username::is_sendable(username) {
+            return Err(AdminError::BadRequest(format!(
+                "The username {:?} could not be sent back as a header",
+                username
+            )));
         }
         let username: Username = username.into();
         let mut mutations = Vec::new();
@@ -81,10 +88,43 @@ enum AuthenticationType {
     DomainRegex,
 }
 
+impl AuthenticationType {
+    /// What `X-Rauthy-Auth-Type` reports. A `&'static str` rather than a `Debug` formatting, so
+    /// the header is built by a conversion that cannot fail and needs no allocation.
+    fn as_str(&self) -> &'static str {
+        match self {
+            BasicAuth => "BasicAuth",
+            BypassTokenHeader => "BypassTokenHeader",
+            BypassTokenQuery => "BypassTokenQuery",
+            BypassTokenPath => "BypassTokenPath",
+            ClientIp => "ClientIp",
+            Unauthenticated => "Unauthenticated",
+            DomainRegex => "DomainRegex",
+        }
+    }
+}
+
 /// Comparison that does not return early, so a wrong token cannot be discovered a byte at a time.
 fn secret_eq(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// A header value carrying `raw`, or `None` when no header could.
+///
+/// The values that reach here are not rauthy's to choose - a username comes from the auth file,
+/// which may have been edited by hand or written by an older rauthy that did not check it. Losing
+/// an informational header is a far smaller thing than panicking the handler: nginx is waiting on
+/// the *status* of this response to decide whether to serve the request, and a panicked handler
+/// closes the connection without giving it one.
+fn header_value(raw: &str) -> Option<HeaderValue> {
+    match HeaderValue::from_str(raw) {
+        Ok(value) => Some(value),
+        Err(_) => {
+            log::warn!("Omitting a header: {:?} is not a value one can carry", raw);
+            None
+        }
+    }
 }
 
 /// Guards the endpoints that change state: /reload, /mutate and POST /user.
@@ -122,8 +162,7 @@ fn admin_guard(
 pub async fn start(config: Config) -> Result<(), RauthyError> {
     let listen = config.listen;
     log::info!("Starting Rauthy on: {:?}", listen);
-    let admin_token = config.admin_token.clone();
-    if admin_token.is_none() {
+    if config.admin_token.is_none() {
         log::warn!(
             "ADMIN_TOKEN is not set, so /reload, /mutate and POST /user answer any client on the \
              loopback interface - which includes a reverse proxy forwarding those paths from the \
@@ -131,6 +170,19 @@ pub async fn start(config: Config) -> Result<(), RauthyError> {
             ADMIN_HEADER
         );
     }
+
+    warp::serve(routes(config)).run(listen).await;
+    Ok(())
+}
+
+/// Every route rauthy serves, in the order they are tried.
+///
+/// Separate from [`start`] so that tests can drive the real routing table. Which path reaches
+/// which handler is a security decision here and not merely a wiring one: the last route matches
+/// anything and answers `200` to an authorized caller, so a named route that matches more of the
+/// url space than it means to hands out that `200` without asking anyone.
+fn routes(config: Config) -> impl Filter<Extract = impl Reply, Error = Rejection> + Clone {
+    let admin_token = config.admin_token.clone();
     let config = Arc::new(Mutex::new(config));
     let config = warp::any().map(move || Arc::clone(&config));
 
@@ -156,13 +208,22 @@ pub async fn start(config: Config) -> Result<(), RauthyError> {
         }
     });
 
-    let status_route = warp::path("status").map(|| StatusCode::OK);
+    // Every named route ends its path. `warp::path` matches one *segment* and leaves the rest to
+    // whatever comes next, so without this `/status/private` is the status route - answering an
+    // unauthenticated `200`, which is precisely how nginx is told to serve a request. The admin
+    // routes end theirs for the same reason: `/reload/anything` should be an auth check, not a
+    // reload that happens to have trailing path on it.
+    let status_route = warp::path("status")
+        .and(warp::path::end())
+        .map(|| StatusCode::OK);
     let reload_route = warp::path("reload")
+        .and(warp::path::end())
         .and(admin_guard(admin_token.clone()))
         .and(config.clone())
         .then(reload_config)
         .map(admin_reply);
     let mutate_route = warp::path(MUTATE_PATH)
+        .and(warp::path::end())
         .and(warp::post())
         .and(admin_guard(admin_token.clone()))
         .and(warp::body::bytes())
@@ -170,6 +231,7 @@ pub async fn start(config: Config) -> Result<(), RauthyError> {
         .then(mutate)
         .map(admin_reply);
     let user_route = warp::path("user")
+        .and(warp::path::end())
         .and(warp::post())
         .and(admin_guard(admin_token))
         .and(warp::body::bytes())
@@ -185,14 +247,11 @@ pub async fn start(config: Config) -> Result<(), RauthyError> {
         .and(warp::path::tail().map(|s: Tail| s.as_str().to_string()))
         .and(warp::header::optional::<String>("host"))
         .and_then(auth);
-    let routes = user_route
+    user_route
         .or(mutate_route)
         .or(reload_route)
         .or(status_route)
-        .or(auth_route);
-
-    warp::serve(routes).run(listen).await;
-    Ok(())
+        .or(auth_route)
 }
 
 /// What every admin handler answers with. Matches the auth route's `Response<String>`.
@@ -305,7 +364,7 @@ async fn auth(
         && config.auth_options.domains.iter().any(|r| r.is_match(host))
     {
         log::debug!("Domain matches bypass regex, authorizing");
-        authorized = AuthenticationType::DomainRegex;
+        authorized = DomainRegex;
     }
 
     if authorized == Unauthenticated
@@ -398,42 +457,143 @@ async fn auth(
     let result = match authorized {
         Unauthenticated => {
             log::debug!("Invalid credentials or IP, requesting auth.");
-            Builder::new()
+            let mut builder = Builder::new()
                 .status(StatusCode::UNAUTHORIZED)
-                .header("X-Rauthy-Authenticated", HeaderValue::from_static("False"))
-                .header(
-                    "WWW-Authenticate",
-                    HeaderValue::from_str(format!("Basic realm=\"{}\"", config.message).as_str())
-                        .unwrap(),
-                )
+                .header("X-Rauthy-Authenticated", HeaderValue::from_static("False"));
+            // BASIC_AUTH_MESSAGE is checked when the config is read, so this holds unless the
+            // check and this line disagree - in which case a 401 without the header is still a
+            // 401, and the operator gets a warning naming the value.
+            if let Some(realm) = header_value(&format!("Basic realm=\"{}\"", config.message)) {
+                builder = builder.header("WWW-Authenticate", realm);
+            }
+            builder
         }
         _ => {
-            let src = format!("{:?}", authorized);
             let mut builder = Builder::new()
                 .status(StatusCode::OK)
                 .header("X-Rauthy-Authenticated", HeaderValue::from_static("True"))
                 .header(
                     "X-Rauthy-Auth-Type",
-                    HeaderValue::from_str(src.clone().as_str()).unwrap(),
+                    HeaderValue::from_static(authorized.as_str()),
                 );
             if config.include_user_header
                 && let Some(user) = logged_in_user
+                && let Some(user) = header_value(&user.to_string())
             {
-                builder = builder.header(
-                    "X-Rauthy-User",
-                    HeaderValue::from_str(&user.to_string()).unwrap(),
-                );
+                builder = builder.header("X-Rauthy-User", user);
             }
             builder
         }
     };
 
-    Ok(result.body(String::new()).unwrap())
+    Ok(result
+        .body(String::new())
+        .expect("a status and a string body are always a valid response"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::auth_options::AuthOptions;
+
+    const ADMIN_TOKEN: &str = "admin-secret";
+
+    /// A server with one user, one token, and X-Rauthy-User turned on. `auth_file: None` so that
+    /// nothing here writes to disk.
+    fn test_config() -> Config {
+        let mut auth_options = AuthOptions::default();
+        auth_options.set_password(&"alice".into(), "hunter2");
+        auth_options.add_token("s3cret".to_string(), "alice".into());
+        Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            message: "Rauthy says no!".to_string(),
+            auth_file: None,
+            auth_options,
+            admin_token: Some(ADMIN_TOKEN.to_string()),
+            include_user_header: true,
+            ignore_ip: false,
+        }
+    }
+
+    /// `warp::path` matches a single segment and leaves the rest to the next filter, so a named
+    /// route without `path::end` also owns everything *below* it - and the route below these is
+    /// the catch-all that answers `200` to an authorized caller. `/status` needs no credentials,
+    /// so before this was fixed `/status/anything` was an unauthenticated `200`, which is exactly
+    /// what tells nginx to serve the request.
+    #[tokio::test]
+    async fn a_named_route_does_not_own_the_paths_beneath_it() {
+        let filter = routes(test_config());
+        let status = async |path: &str| {
+            warp::test::request()
+                .path(path)
+                .reply(&filter)
+                .await
+                .status()
+        };
+
+        assert_eq!(status("/status").await, StatusCode::OK);
+        for below in [
+            "/status/private",
+            "/reload/private",
+            "/user/private",
+            "/mutate/private",
+        ] {
+            assert_eq!(
+                status(below).await,
+                StatusCode::UNAUTHORIZED,
+                "{} should be an ordinary auth check",
+                below
+            );
+        }
+    }
+
+    /// A username is echoed back as X-Rauthy-User, so one that no header can carry used to panic
+    /// the handler - on *every* request by that user, because the name was already in the auth
+    /// file by then. Refused where it is created, and survived where it is used.
+    #[tokio::test]
+    async fn a_username_no_header_can_carry_is_refused_and_never_panics() {
+        let filter = routes(test_config());
+        let created = warp::test::request()
+            .method("POST")
+            .path("/user")
+            .header(ADMIN_HEADER, ADMIN_TOKEN)
+            .body(r#"{"username":"ev\nil","password":"pw"}"#)
+            .reply(&filter)
+            .await;
+        assert_eq!(created.status(), StatusCode::BAD_REQUEST);
+        // named, so that a body this test malformed by accident cannot pass as a refusal
+        assert!(
+            String::from_utf8_lossy(created.body()).contains("could not be sent back"),
+            "refused for the wrong reason: {:?}",
+            created.body()
+        );
+
+        // One that got in before the check existed, or by a hand-edit of the auth file: the auth
+        // decision still has to reach nginx, just without the header it cannot express.
+        let mut config = test_config();
+        config
+            .auth_options
+            .add_token("poisoned".to_string(), "ev\nil".into());
+        let answered = warp::test::request()
+            .path("/x?token=poisoned")
+            .reply(&routes(config))
+            .await;
+        assert_eq!(answered.status(), StatusCode::OK);
+        assert!(!answered.headers().contains_key("X-Rauthy-User"));
+    }
+
+    #[tokio::test]
+    async fn an_authorized_reply_names_the_rule_that_matched() {
+        let filter = routes(test_config());
+        let reply = warp::test::request()
+            .path("/x?token=s3cret")
+            .reply(&filter)
+            .await;
+
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(reply.headers()["X-Rauthy-Auth-Type"], "BypassTokenQuery");
+        assert_eq!(reply.headers()["X-Rauthy-User"], "alice");
+    }
 
     #[test]
     fn secrets_compare_by_value_only() {

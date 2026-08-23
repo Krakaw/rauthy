@@ -5,6 +5,7 @@ pub mod mutation;
 use crate::config::auth_options::AuthOptions;
 use crate::config::mutation::Mutation;
 use crate::error::RauthyError;
+use hyper::header::HeaderValue;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 
@@ -35,6 +36,15 @@ impl Config {
             RauthyError::Config(format!("Invalid LISTEN address {:?}: {}", listen_raw, e))
         })?;
         let message = dotenvy::var("BASIC_AUTH_MESSAGE").unwrap_or("Rauthy says no!".to_string());
+        // The message is quoted into the WWW-Authenticate header of every 401, so a value a
+        // header cannot carry is refused here. Failing to start is something the operator sees;
+        // the alternative is a header quietly missing from every unauthenticated response.
+        if HeaderValue::from_str(&message).is_err() {
+            return Err(RauthyError::Config(format!(
+                "BASIC_AUTH_MESSAGE {:?} cannot be sent as a header - no control characters",
+                message
+            )));
+        }
         let auth_file = dotenvy::var("AUTH_FILE").ok();
         // An empty value is treated as unset, so that ADMIN_TOKEN= cannot become an empty secret
         // that any client can present.

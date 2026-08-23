@@ -96,9 +96,9 @@ fn ip_mutation(matches: &ArgMatches) -> Mutation {
     } else if let Some(ip) = matches.get_one::<IpAddr>("add") {
         Mutation::AddIp {
             ip: *ip,
+            // The spec refuses a blank one, so a value present here is a real username.
             username: matches
                 .get_one::<String>("username")
-                .filter(|u| !u.is_empty())
                 .map(|u| u.clone().into()),
         }
     } else {
@@ -107,6 +107,26 @@ fn ip_mutation(matches: &ArgMatches) -> Mutation {
             ip: *matches.get_one::<IpAddr>("delete").unwrap(),
         }
     }
+}
+
+/// A username, refused if it is one the server could not echo back as `X-Rauthy-User`.
+///
+/// Checked by the argument spec rather than by the builders above, so that a name which would
+/// break every later request by that user is reported as a usage error - before it is written to
+/// the auth file, where nothing but a hand-edit gets it out again.
+fn username_value(raw: &str) -> Result<String, String> {
+    // Trimmed to match what POST /user stores, so the two ways in cannot produce two users.
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("a username cannot be blank".to_string());
+    }
+    if !Username::is_sendable(name) {
+        return Err(format!(
+            "{:?} could not be sent back as the X-Rauthy-User header - no control characters",
+            raw
+        ));
+    }
+    Ok(name.to_string())
 }
 
 /// The full argument spec. Kept separate from `get_matches` so tests can parse
@@ -190,6 +210,7 @@ pub fn command() -> Command {
                     Arg::new("username")
                         .short('u')
                         .required(true)
+                        .value_parser(username_value)
                         .help("Adds a username for basic auth"),
                 )
                 .arg(
@@ -267,6 +288,7 @@ pub fn command() -> Command {
                     Arg::new("username")
                         .short('u')
                         .required_unless_present_any(["remove-token", "clear-tokens"])
+                        .value_parser(username_value)
                         .help("Username the token authenticates as"),
                 )
                 .arg(
@@ -306,6 +328,7 @@ pub fn command() -> Command {
                     Arg::new("username")
                         .short('u')
                         .required_unless_present("clear")
+                        .value_parser(username_value)
                         .help("Adds a command for this username"),
                 )
                 .arg(Arg::new("name").short('n').help("A name for the command"))
@@ -366,6 +389,7 @@ pub fn command() -> Command {
                     Arg::new("username")
                         .short('u')
                         .requires("add")
+                        .value_parser(username_value)
                         .help("Add a username for the IP address"),
                 )
                 .arg(
@@ -428,6 +452,10 @@ mod tests {
                 "allow ip 10.0.0.1 for alice",
             ),
             (vec!["rauthy", "ip", "-d", "10.0.0.1"], "remove ip 10.0.0.1"),
+            (
+                vec!["rauthy", "user", "-u", " alice ", "-p", "pw"],
+                "set password for alice", // trimmed, as POST /user trims
+            ),
             (vec!["rauthy", "ip", "-C"], "clear all allowed ips"),
         ];
 
@@ -457,6 +485,14 @@ mod tests {
         assert!(rejected(&["rauthy", "domain", "-a", "(unclosed"]));
         assert!(rejected(&["rauthy", "bypass", "-r", ""]));
         assert!(rejected(&["rauthy", "bypass", "-u", "alice", "-a", ""]));
+        // a username the server could not echo back as X-Rauthy-User
+        assert!(rejected(&["rauthy", "user", "-u", "ev\nil", "-p", "pw"]));
+        assert!(rejected(&["rauthy", "user", "-u", "  ", "-p", "pw"]));
+        assert!(rejected(&["rauthy", "bypass", "-u", "ev\nil", "-a", "tok"]));
+        assert!(rejected(&["rauthy", "cmd", "-u", "ev\nil", "-c", "echo"]));
+        assert!(rejected(&[
+            "rauthy", "ip", "-a", "10.0.0.1", "-u", "ev\nil"
+        ]));
         // a command still needs its user and its command
         assert!(rejected(&["rauthy", "cmd", "-u", "alice"]));
     }

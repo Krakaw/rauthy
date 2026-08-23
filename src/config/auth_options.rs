@@ -1,5 +1,6 @@
 use crate::config::command::UserCommand;
 use base64::{Engine, engine::general_purpose::URL_SAFE};
+use hyper::header::HeaderValue;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -25,6 +26,18 @@ impl From<String> for Username {
 impl From<&str> for Username {
     fn from(s: &str) -> Self {
         Self(s.to_string())
+    }
+}
+
+impl Username {
+    /// Whether `raw` could be sent back as the `X-Rauthy-User` header.
+    ///
+    /// Asked with the very conversion the response performs, so the two cannot disagree about
+    /// what is acceptable. Every place a username is created checks this, because the cost of
+    /// letting one through is not borne by the request that created it: the name is written to
+    /// the auth file, and from then on *every* request by that user fails.
+    pub fn is_sendable(raw: &str) -> bool {
+        HeaderValue::from_str(raw).is_ok()
     }
 }
 
@@ -159,6 +172,20 @@ mod tests {
         opts.set_password(&"bob".into(), "pass");
         // padded URL-safe base64 of "bob:pass" — existing auth.json files depend on this exact key
         assert!(opts.passwords.contains_key("Ym9iOnBhc3M="));
+    }
+
+    #[test]
+    fn a_username_is_sendable_only_when_a_header_could_carry_it() {
+        assert!(Username::is_sendable("alice"));
+        assert!(Username::is_sendable("alice smith"));
+        assert!(Username::is_sendable("a.b-c_d@example.com"));
+        // a header value is bytes, not ascii, so an accented name is fine
+        assert!(Username::is_sendable("jos\u{e9}"));
+        // the ways a name breaks the header it is echoed in: control characters
+        assert!(!Username::is_sendable("ev\nil"));
+        assert!(!Username::is_sendable("ev\ril"));
+        assert!(!Username::is_sendable("ev\0il"));
+        assert!(!Username::is_sendable("ev\u{7f}il"));
     }
 
     #[test]
