@@ -22,6 +22,9 @@ services:
       - HEALTH_LISTEN=127.0.0.1:3032
       # How long an allow list entry lasts once granted. Unset, entries never expire.
       - IP_TTL=30d
+      # And how long a bypass token lasts once added. A token gets written down - in a bookmark,
+      # a cron line, a chat message - so a leaked one works until something ends it.
+      #- TOKEN_TTL=90d
       # A bypass token in the last path segment. Set this to false unless something is using it:
       # a credential in the path is a credential in every access log, browser history and
       # Referer between here and the client.

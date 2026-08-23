@@ -132,6 +132,11 @@ unbounded disk. Reaching the limit drops the oldest entries, whose owners authen
 operator who had turned IP auth off went on quietly collecting a list that would all become live
 the day anyone turned it back on.
 
+Set `TOKEN_TTL` so bypass tokens expire too. A token is used verbatim and gets written down — in a
+bookmark, a cron line, a chat message — so a leaked one works until something ends it. As with
+`IP_TTL`, tokens carried over from an older `auth.json` have no recorded age and never expire;
+`rauthy bypass -c` clears them.
+
 `rauthy user -u alice -D` removes a user completely — password, tokens, commands, and the allow-list
 entries they hold. That last part is why it exists: an allow-listed address needs no credentials at
 all, so removing only the password leaves every address they ever logged in from still able to get

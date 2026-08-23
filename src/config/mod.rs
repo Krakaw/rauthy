@@ -43,6 +43,8 @@ pub struct Config {
     pub trusted_proxies: TrustedProxies,
     /// How long an allow list entry lasts. `None` - the default - is for ever.
     pub ip_ttl: Option<Duration>,
+    /// How long a bypass token lasts. `None` - the default - is for ever.
+    pub token_ttl: Option<Duration>,
     /// How many allow list entries to keep. `None` - the default - is as many as arrive.
     ///
     /// Every new address is an entry, and every entry is rewritten with the whole file on the
@@ -140,19 +142,16 @@ impl Config {
         // Unset means for ever, which is what rauthy has always done: an allow list entry that
         // started expiring because somebody upgraded would lock people out of the thing being
         // guarded, without anyone having asked for it. .env.sample suggests a value to set.
-        let ip_ttl = match dotenvy::var("IP_TTL") {
-            Ok(raw) if !raw.trim().is_empty() => Some(parse_duration(&raw).ok_or_else(|| {
-                RauthyError::Config(format!(
-                    "IP_TTL {:?} is not a duration - write it as 30d, 12h, 90m, 45s, or a number \
-                     of seconds. Leave it unset for entries that never expire.",
-                    raw
-                ))
-            })?),
-            _ => None,
-        };
+        let ip_ttl = duration_setting("IP_TTL")?;
         match ip_ttl {
             Some(ttl) => log::info!("Allow list entries expire {:?} after they are granted", ttl),
             None => log::debug!("IP_TTL is not set, so allow list entries never expire"),
+        }
+
+        let token_ttl = duration_setting("TOKEN_TTL")?;
+        match token_ttl {
+            Some(ttl) => log::info!("Bypass tokens expire {:?} after they are granted", ttl),
+            None => log::debug!("TOKEN_TTL is not set, so bypass tokens never expire"),
         }
 
         let max_allowed_ips = match dotenvy::var("MAX_ALLOWED_IPS") {
@@ -181,6 +180,7 @@ impl Config {
             health_listen,
             trusted_proxies,
             ip_ttl,
+            token_ttl,
             max_allowed_ips,
         })
     }
@@ -373,6 +373,24 @@ fn warn_if_broad(trusted: &TrustedProxies, listen: SocketAddr) {
         listen,
         listen
     );
+}
+
+/// A duration setting, or `None` when it is unset or empty.
+///
+/// Both of rauthy's are "unset means for ever", because something that started expiring because
+/// somebody upgraded takes access away from people who never asked for that.
+fn duration_setting(name: &str) -> Result<Option<Duration>, RauthyError> {
+    match dotenvy::var(name) {
+        Ok(raw) if !raw.trim().is_empty() => Some(parse_duration(&raw).ok_or_else(|| {
+            RauthyError::Config(format!(
+                "{} {:?} is not a duration - write it as 30d, 12h, 90m, 45s, or a number of \
+                 seconds. Leave it unset for something that never expires.",
+                name, raw
+            ))
+        })),
+        _ => None,
+    }
+    .transpose()
 }
 
 /// A duration written the way a person writes one: `30d`, `12h`, `90m`, `45s`, or a bare number

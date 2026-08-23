@@ -167,6 +167,8 @@ pub fn command() -> Command {
                                    a number of seconds. Unset, entries never expire\n  \
                MAX_ALLOWED_IPS     How many allow list entries to keep, oldest dropped first. \
                                    Unset, as many as arrive\n  \
+               TOKEN_TTL           How long a bypass token lasts after it is added, same \
+                                   format as IP_TTL. Unset, tokens never expire\n  \
                ADMIN_TOKEN         Secret required by the admin endpoints, sent as the \
                                    x-rauthy-admin header. Unset, rauthy generates one and \
                                    writes it to $AUTH_FILE.admin (0600), which is where the \

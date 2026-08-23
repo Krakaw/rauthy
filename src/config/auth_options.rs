@@ -91,6 +91,12 @@ pub struct AuthOptions {
     /// over working credentials, which is the whole of what a backup or a stray copy leaks.
     #[serde(default)]
     pub token_hashes: HashMap<String, Username>,
+    /// When each token was granted, in seconds since the epoch, for `TOKEN_TTL`.
+    ///
+    /// Its own map for the same reasons as [`Self::ip_granted`]: a token from a file written
+    /// before rauthy recorded this has no age, and so never expires.
+    #[serde(default)]
+    pub token_granted: HashMap<String, u64>,
     /// When each allowed address was granted, in seconds since the epoch, for `IP_TTL`.
     ///
     /// Its own map rather than a field on the entry, so that an auth file written before this
@@ -215,6 +221,8 @@ impl AuthOptions {
             }
         }
         for (token, username) in &tokens {
+            // No grant time: this token is as old as the file it came from, and rauthy has no
+            // idea how old that is. TOKEN_TTL leaves it alone rather than guessing.
             self.token_hashes.insert(token_key(token), username.clone());
         }
 
@@ -245,15 +253,51 @@ impl AuthOptions {
     }
 
     pub fn add_token(&mut self, token: String, username: Username) {
-        self.token_hashes.insert(token_key(&token), username);
+        let key = token_key(&token);
+        self.token_granted.insert(key.clone(), now_seconds());
+        self.token_hashes.insert(key, username);
     }
 
     pub fn remove_token(&mut self, token: &str) {
-        self.token_hashes.remove(&token_key(token));
+        let key = token_key(token);
+        self.token_hashes.remove(&key);
+        self.token_granted.remove(&key);
     }
 
     pub fn clear_tokens(&mut self) {
         self.token_hashes.clear();
+        self.token_granted.clear();
+    }
+
+    /// Drops every token granted longer ago than `ttl`, and says whether it dropped any.
+    ///
+    /// A token is a credential somebody wrote down - in a bookmark, in a cron line, in a chat
+    /// message - and it is used verbatim, so a leak of one is permanent unless something ends it.
+    /// A token with no grant time is left alone for the same reason an address with none is:
+    /// it came from a file written before rauthy recorded them, and picking an age out of the air
+    /// would revoke a working credential on somebody's behalf. `rauthy bypass -c` is how an
+    /// operator asks for that.
+    pub fn expire_tokens(&mut self, ttl: Duration, now: u64) -> bool {
+        let cutoff = now.saturating_sub(ttl.as_secs());
+        let expired: Vec<String> = self
+            .token_granted
+            .iter()
+            .filter(|(_, granted)| **granted <= cutoff)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &expired {
+            // The key is a hash, so this names which token went without being the token.
+            log::info!(
+                "Bypass token {} has expired",
+                self.token_hashes
+                    .get(key)
+                    .map(|user| format!("for {}", user))
+                    .unwrap_or_else(|| "with no owner".to_string())
+            );
+            self.token_hashes.remove(key);
+            self.token_granted.remove(key);
+        }
+        !expired.is_empty()
     }
 
     /// Takes away every way `username` has of authenticating, including the ones they are not
@@ -266,8 +310,15 @@ impl AuthOptions {
     /// no name on it and belongs to nobody, so it stays.
     pub fn remove_user(&mut self, username: &Username) {
         self.password_hashes.remove(username);
-        self.token_hashes.retain(|_, owner| owner != username);
         self.commands.remove(username);
+
+        let AuthOptions {
+            token_hashes,
+            token_granted,
+            ..
+        } = self;
+        token_hashes.retain(|_, owner| owner != username);
+        token_granted.retain(|key, _| token_hashes.contains_key(key));
 
         let AuthOptions {
             ips, ip_granted, ..
@@ -473,6 +524,36 @@ mod tests {
         let stored = opts.password_hash(&"alice".into()).unwrap().to_string();
         assert!(verify_password("new".to_string(), stored.clone()).await);
         assert!(!verify_password("old".to_string(), stored).await);
+    }
+
+    #[test]
+    fn a_token_expires_a_ttl_after_it_was_granted() {
+        let ttl = Duration::from_secs(60);
+        let now = 10_000;
+        let mut opts = AuthOptions::default();
+        opts.add_token("fresh-token-long-enough-here".to_string(), "alice".into());
+        opts.add_token("stale-token-long-enough-here".to_string(), "alice".into());
+        opts.token_granted
+            .insert(token_key("fresh-token-long-enough-here"), now - 59);
+        opts.token_granted
+            .insert(token_key("stale-token-long-enough-here"), now - 61);
+
+        assert!(opts.expire_tokens(ttl, now));
+        assert!(opts.check_token("fresh-token-long-enough-here").is_some());
+        assert!(opts.check_token("stale-token-long-enough-here").is_none());
+        assert!(!opts.expire_tokens(ttl, now), "nothing left to expire");
+    }
+
+    /// A token carried over from a file written before rauthy recorded grant times has no age,
+    /// and revoking a working credential on a guess is not rauthy's to do.
+    #[test]
+    fn a_token_with_no_grant_time_never_expires() {
+        let old = r#"{"tokens":{"ancient-token":"alice"}}"#;
+        let (mut opts, migrated) = AuthOptions::from_json(old).unwrap();
+        assert!(migrated);
+
+        assert!(!opts.expire_tokens(Duration::from_secs(1), now_seconds()));
+        assert_eq!(opts.check_token("ancient-token"), Some("alice".into()));
     }
 
     /// A token is looked up by value, so it is stored as something the offered token turns into.

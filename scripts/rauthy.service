@@ -46,6 +46,9 @@ Environment=RUST_LOG=info
 #Environment=IP_TTL=30d
 # How many allow list entries to keep, oldest dropped first. Unset, as many as arrive.
 #Environment=MAX_ALLOWED_IPS=10000
+# How long a bypass token lasts after it is added, same format as IP_TTL. Unset, tokens never
+# expire, so a leaked one works for ever.
+#Environment=TOKEN_TTL=90d
 # Where GET /status is served. Its own socket, never LISTEN - on LISTEN it would be a path that
 # answers 200 with no credentials, which is how nginx is told to serve a request.
 #Environment=HEALTH_LISTEN=127.0.0.1:3032

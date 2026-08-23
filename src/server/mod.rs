@@ -708,11 +708,18 @@ async fn auth(
                 .expect("a status and a string body are always a valid response"));
         }
 
-        // Before the allow list is consulted, so an entry that has run out is never the thing that
+        // Before anything is consulted, so a credential that has run out is never the thing that
         // authorizes a request - not even the one that notices it has run out.
-        if let Some(ttl) = config.ip_ttl
-            && config.auth_options.expire_ips(ttl, now_seconds())
-        {
+        let now = now_seconds();
+        // `|` and not `||`: both have to run. Short circuiting would leave tokens unexpired
+        // whenever an address happened to expire in the same request.
+        let expired = config
+            .ip_ttl
+            .is_some_and(|ttl| config.auth_options.expire_ips(ttl, now))
+            | config
+                .token_ttl
+                .is_some_and(|ttl| config.auth_options.expire_tokens(ttl, now));
+        if expired {
             persist(&config).await;
         }
 
@@ -866,6 +873,7 @@ mod tests {
             health_listen: None,
             trusted_proxies: TrustedProxies::loopback(),
             ip_ttl: None,
+            token_ttl: None,
             max_allowed_ips: None,
         }
     }
@@ -1352,6 +1360,33 @@ mod tests {
             from_that_address().reply(&routes(expired)).await.status(),
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    /// A token is used verbatim and written down somewhere - a bookmark, a cron line, a chat
+    /// message - so a leaked one works until something ends it.
+    #[tokio::test]
+    async fn a_bypass_token_stops_working_once_its_ttl_has_run_out() {
+        let by_token = async |config: Config| {
+            let filter = routes(config);
+            warp::test::request()
+                .remote_addr("203.0.113.9:5000".parse().unwrap())
+                .path("/private")
+                .header("x-bypass-token", TOKEN)
+                .reply(&filter)
+                .await
+                .status()
+        };
+
+        let mut config = test_config();
+        config.token_ttl = Some(std::time::Duration::from_secs(60));
+        let mut expired = config.clone();
+        assert_eq!(by_token(config).await, StatusCode::OK);
+
+        // the same token, granted a minute and a second ago
+        let key = crate::config::auth_options::token_key(TOKEN);
+        let granted = expired.auth_options.token_granted[&key];
+        expired.auth_options.token_granted.insert(key, granted - 61);
+        assert_eq!(by_token(expired).await, StatusCode::UNAUTHORIZED);
     }
 
     /// The default, and what rauthy has always done.
