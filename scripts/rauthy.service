@@ -8,9 +8,12 @@
 #   sudo systemctl enable --now rauthy
 #
 # The auth file lives in the StateDirectory below, i.e. /var/lib/rauthy/auth.json.
-# Edit it with the CLI as the service user so the file keeps its ownership:
-#   sudo -u rauthy AUTH_FILE=/var/lib/rauthy/auth.json rauthy user -u alice -p hunter2
-#   sudo systemctl reload rauthy
+# While the service is running the CLI sends changes to it over LISTEN, so they apply at once and
+# the service stays the only writer of the file. Pass LISTEN, and ADMIN_TOKEN if it is set:
+#   sudo -u rauthy AUTH_FILE=/var/lib/rauthy/auth.json LISTEN=127.0.0.1:3031 \
+#     rauthy user -u alice -p hunter2
+# Only when the service is stopped does the CLI write the file itself, so run it as the service
+# user to keep the file's ownership. scripts/rauthyctl wraps all of this up.
 #
 # Logs:
 #   journalctl -u rauthy -f
@@ -38,11 +41,19 @@ Environment=RUST_LOG=info
 #Environment=BASIC_AUTH_MESSAGE=Rauthy says no!
 #Environment=INCLUDE_USER_HEADER=false
 #Environment=IGNORE_IP=false
+# Set this if anything but a loopback client can reach LISTEN - a reverse proxy forwarding the
+# original request path counts. Keep it out of this world-readable unit; put it in the
+# EnvironmentFile below, mode 0600.
+#Environment=ADMIN_TOKEN=change-me
 EnvironmentFile=-/etc/rauthy/rauthy.env
 
 ExecStart=/usr/local/bin/rauthy
-# Re-reads AUTH_FILE without dropping connections. The URL must match LISTEN above.
-ExecReload=/usr/bin/curl -fsS -o /dev/null http://127.0.0.1:3031/reload
+# Re-reads AUTH_FILE without dropping connections, for hand-edits of the file; changes made with
+# the CLI need no reload. The URL must match LISTEN above. The header is ignored when ADMIN_TOKEN
+# is unset, and required when it is set. A wrong token falls through to an ordinary auth check,
+# which answers 200 - so this tests for the 204 that only a real reload returns, rather than
+# trusting `curl -f` and reporting a reload that never happened. %% is a literal % to systemd.
+ExecReload=/bin/sh -c 'test "$(curl -sS -o /dev/null -w %%{http_code} -H "x-rauthy-admin: $ADMIN_TOKEN" http://127.0.0.1:3031/reload)" = 204'
 
 Restart=on-failure
 RestartSec=5s

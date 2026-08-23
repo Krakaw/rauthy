@@ -1,23 +1,31 @@
 #!/bin/bash
 # Wrapper for the rauthy CLI against the systemd service auth file.
-# Runs as the service user so /var/lib/rauthy/auth.json keeps its ownership,
-# then reloads the running server so the change takes effect immediately.
+# Runs as the service user so /var/lib/rauthy/auth.json keeps its ownership if
+# the cli has to write it. While the service is up the cli sends the change to
+# it over $LISTEN instead, so it takes effect immediately with no reload.
 #
 #   ./rauthyctl user -u alice -p hunter2
 #   ./rauthyctl bypass -u alice -a s3cret-token
 #   ./rauthyctl ip -d 192.168.1.50
 #   ./rauthyctl --help
 #
-# Must be run as root (runuser needs it). Keep in sync with rauthy.service.
+# Must be run as root (runuser needs it).
 set -e
 
+# Defaults, matching rauthy.service.
 AUTH_FILE=/var/lib/rauthy/auth.json
 LISTEN=127.0.0.1:3031
 
-/usr/sbin/runuser -u rauthy -- env AUTH_FILE="$AUTH_FILE" RUST_LOG="${RUST_LOG:-info}" \
-  /usr/local/bin/rauthy "$@"
-
-# --help/--version and friends do not touch the file; reloading anyway is harmless.
-if systemctl is-active --quiet rauthy; then
-  curl -fsS -o /dev/null "http://${LISTEN}/reload" && echo "reloaded rauthy"
+# The service's own settings win, so this cannot drift from what the server is
+# actually running - and so ADMIN_TOKEN is read from the 0600 file the unit
+# points at rather than being pasted into this script.
+ENV_FILE=/etc/rauthy/rauthy.env
+if [ -r "$ENV_FILE" ]; then
+  set -a
+  . "$ENV_FILE"
+  set +a
 fi
+
+# LISTEN matters even for the cli: it is where the change is sent when the service is running.
+exec /usr/sbin/runuser -u rauthy -- env AUTH_FILE="$AUTH_FILE" LISTEN="$LISTEN" \
+  ADMIN_TOKEN="${ADMIN_TOKEN:-}" RUST_LOG="${RUST_LOG:-info}" /usr/local/bin/rauthy "$@"

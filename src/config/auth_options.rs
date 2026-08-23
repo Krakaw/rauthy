@@ -16,12 +16,6 @@ impl std::fmt::Display for Username {
     }
 }
 
-impl PartialEq<String> for Username {
-    fn eq(&self, other: &String) -> bool {
-        &self.0 == other
-    }
-}
-
 impl From<String> for Username {
     fn from(s: String) -> Self {
         Self(s)
@@ -45,26 +39,20 @@ pub struct AuthOptions {
 }
 
 impl AuthOptions {
-    pub fn from_string(str: String) -> Self {
-        serde_json::from_str(str.as_str()).unwrap_or_default()
+    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(json)
     }
 
-    pub fn add_password(&mut self, username: String, password: String) {
+    /// Gives the user exactly one password, replacing any they already had.
+    ///
+    /// The replacement is the whole point, so it lives here rather than in each caller: the
+    /// passwords map is keyed by the encoded credential, so adding without removing would leave
+    /// the old password working.
+    pub fn set_password(&mut self, username: &Username, password: &str) {
+        self.passwords.retain(|_, u| u != username);
         // Padded URL-safe base64 — existing auth.json files key passwords on this exact encoding.
         let encoded = URL_SAFE.encode(format!("{}:{}", username, password));
-        self.passwords.insert(encoded, username.into());
-    }
-
-    pub fn remove_password_by_user(&mut self, username: String) {
-        let passwords_for_user: Vec<_> = self
-            .passwords
-            .iter()
-            .filter(|(_, u)| u == &&username)
-            .map(|(k, _)| k.clone())
-            .collect();
-        for password in passwords_for_user {
-            self.passwords.remove(&password);
-        }
+        self.passwords.insert(encoded, username.clone());
     }
 
     pub fn check_token(&mut self, token: &String) -> Option<Username> {
@@ -80,7 +68,7 @@ impl AuthOptions {
     }
 
     pub fn clear_tokens(&mut self) {
-        self.tokens = HashMap::new();
+        self.tokens.clear();
     }
 
     pub fn add_command(&mut self, username: &Username, command: UserCommand) {
@@ -117,6 +105,10 @@ impl AuthOptions {
         self.ips.remove(ip);
     }
 
+    pub fn clear_ips(&mut self) {
+        self.ips.clear();
+    }
+
     pub fn add_domain_regex(&mut self, regex: Regex) {
         self.remove_domain_regex(&regex);
         self.domains.push(regex);
@@ -128,7 +120,7 @@ impl AuthOptions {
     }
 
     pub fn clear_domain_regexes(&mut self) {
-        self.domains = vec![];
+        self.domains.clear();
     }
 }
 
@@ -164,7 +156,7 @@ mod tests {
     #[test]
     fn password_encoding_is_stable_across_base64_versions() {
         let mut opts = AuthOptions::default();
-        opts.add_password("bob".to_string(), "pass".to_string());
+        opts.set_password(&"bob".into(), "pass");
         // padded URL-safe base64 of "bob:pass" — existing auth.json files depend on this exact key
         assert!(opts.passwords.contains_key("Ym9iOnBhc3M="));
     }

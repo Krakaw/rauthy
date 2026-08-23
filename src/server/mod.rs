@@ -1,19 +1,22 @@
 use crate::config::Config;
 use crate::config::auth_options::Username;
 use crate::config::command::UserCommand;
+use crate::config::mutation::Mutation;
 use crate::error::RauthyError;
+use crate::protocol::{ADMIN_HEADER, ADMIN_OK, MUTATE_PATH};
 use crate::server::AuthenticationType::{
     BasicAuth, BypassTokenHeader, BypassTokenPath, BypassTokenQuery, ClientIp, Unauthenticated,
 };
+use bytes::Bytes;
 use serde::Deserialize;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use warp::filters::path::Tail;
 use warp::http::response::Builder;
 use warp::http::{HeaderMap, HeaderValue, StatusCode};
-use warp::{Filter, Reply};
+use warp::{Filter, Rejection, Reply};
 
 #[derive(Deserialize)]
 pub struct AddUser {
@@ -21,6 +24,45 @@ pub struct AddUser {
     pub password: Option<String>,
     pub token: Option<String>,
     pub command: Option<UserCommand>,
+}
+
+impl AddUser {
+    /// The changes this request describes, or why it describes none.
+    ///
+    /// Owns what a well-formed request is, so that no caller has to know the username is the
+    /// trimmed field or that a request asking for nothing is not a create.
+    fn mutations(self) -> Result<Vec<Mutation>, AdminError> {
+        let username = self.username.trim();
+        if username.is_empty() {
+            return Err(AdminError::BadRequest(
+                "The request has no username".to_string(),
+            ));
+        }
+        let username: Username = username.into();
+        let mut mutations = Vec::new();
+        if let Some(password) = self.password.filter(|p| !p.is_empty()) {
+            mutations.push(Mutation::SetPassword {
+                username: username.clone(),
+                password,
+            });
+        }
+        if let Some(token) = self.token.filter(|t| !t.is_empty()) {
+            mutations.push(Mutation::AddToken {
+                username: username.clone(),
+                token,
+            });
+        }
+        if let Some(command) = self.command {
+            mutations.push(Mutation::AddCommand { username, command });
+        }
+
+        if mutations.is_empty() {
+            return Err(AdminError::BadRequest(
+                "The request asks for no password, token or command".to_string(),
+            ));
+        }
+        Ok(mutations)
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -39,9 +81,56 @@ enum AuthenticationType {
     DomainRegex,
 }
 
+/// Comparison that does not return early, so a wrong token cannot be discovered a byte at a time.
+fn secret_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Guards the endpoints that change state: /reload, /mutate and POST /user.
+///
+/// With an `ADMIN_TOKEN` configured a caller must present it in the `x-rauthy-admin` header.
+/// Without one, only clients on the loopback interface may use them.
+///
+/// A caller that fails the guard is *rejected* rather than refused outright, so the request falls
+/// through to the ordinary auth route below. That matters behind a reverse proxy: nginx forwards
+/// the original request uri, so a visitor asking for `https://yoursite/reload` arrives here on
+/// that path. Rejecting means they get a normal auth decision instead of reaching the endpoint.
+fn admin_guard(
+    admin_token: Option<String>,
+) -> impl Filter<Extract = (), Error = Rejection> + Clone {
+    warp::header::optional::<String>(ADMIN_HEADER)
+        .and(warp::addr::remote())
+        .and_then(move |supplied: Option<String>, peer: Option<SocketAddr>| {
+            let admin_token = admin_token.clone();
+            async move {
+                let allowed = match &admin_token {
+                    Some(token) => supplied.is_some_and(|s| secret_eq(&s, token)),
+                    None => peer.is_some_and(|peer| peer.ip().is_loopback()),
+                };
+                if allowed {
+                    Ok(())
+                } else {
+                    log::debug!("Refusing an admin request from {:?}", peer);
+                    Err(warp::reject::not_found())
+                }
+            }
+        })
+        .untuple_one()
+}
+
 pub async fn start(config: Config) -> Result<(), RauthyError> {
     let listen = config.listen;
     log::info!("Starting Rauthy on: {:?}", listen);
+    let admin_token = config.admin_token.clone();
+    if admin_token.is_none() {
+        log::warn!(
+            "ADMIN_TOKEN is not set, so /reload, /mutate and POST /user answer any client on the \
+             loopback interface - which includes a reverse proxy forwarding those paths from the \
+             internet. Set ADMIN_TOKEN to require the {} header instead.",
+            ADMIN_HEADER
+        );
+    }
     let config = Arc::new(Mutex::new(config));
     let config = warp::any().map(move || Arc::clone(&config));
 
@@ -69,13 +158,24 @@ pub async fn start(config: Config) -> Result<(), RauthyError> {
 
     let status_route = warp::path("status").map(|| StatusCode::OK);
     let reload_route = warp::path("reload")
+        .and(admin_guard(admin_token.clone()))
         .and(config.clone())
-        .and_then(reload_config);
+        .then(reload_config)
+        .map(admin_reply);
+    let mutate_route = warp::path(MUTATE_PATH)
+        .and(warp::post())
+        .and(admin_guard(admin_token.clone()))
+        .and(warp::body::bytes())
+        .and(config.clone())
+        .then(mutate)
+        .map(admin_reply);
     let user_route = warp::path("user")
         .and(warp::post())
-        .and(warp::body::json())
+        .and(admin_guard(admin_token))
+        .and(warp::body::bytes())
         .and(config.clone())
-        .and_then(add_user);
+        .then(add_user)
+        .map(admin_reply);
     let auth_route = warp::any()
         .and(config.clone())
         .and(ips)
@@ -85,62 +185,94 @@ pub async fn start(config: Config) -> Result<(), RauthyError> {
         .and(warp::path::tail().map(|s: Tail| s.as_str().to_string()))
         .and(warp::header::optional::<String>("host"))
         .and_then(auth);
-    let routes = user_route.or(reload_route).or(status_route).or(auth_route);
+    let routes = user_route
+        .or(mutate_route)
+        .or(reload_route)
+        .or(status_route)
+        .or(auth_route);
 
     warp::serve(routes).run(listen).await;
     Ok(())
 }
 
-pub async fn reload_config(config: Arc<Mutex<Config>>) -> Result<impl Reply, warp::Rejection> {
-    log::info!("Reloading config");
-    let new_conf = Config::new().await?;
-    let mut config = config.lock().await;
-    config.auth_options = new_conf.auth_options;
-    Ok(StatusCode::OK)
+/// What every admin handler answers with. Matches the auth route's `Response<String>`.
+type AdminResponse = warp::http::Response<String>;
+
+/// Why an admin request could not be answered with its success status.
+///
+/// One type for both halves so a handler reads as a straight `?` chain, and so the 400-vs-500
+/// choice is made once here rather than at each call site.
+pub enum AdminError {
+    /// The request itself was wrong. 400.
+    BadRequest(String),
+    /// Rauthy could not carry it out. 500.
+    Internal(RauthyError),
 }
 
-#[derive(Debug)]
-struct InvalidUserName;
+impl From<RauthyError> for AdminError {
+    fn from(e: RauthyError) -> Self {
+        AdminError::Internal(e)
+    }
+}
 
-impl warp::reject::Reject for InvalidUserName {}
+/// Turns an admin handler's outcome into its response.
+///
+/// Admin handlers are infallible by type, and the routes below reach them with `then` rather
+/// than `and_then`, so they *cannot* signal failure by rejecting. That matters: a rejection
+/// falls through to the catch-all auth route and comes back as an auth decision, so a failed
+/// write would reach the cli as a 200 or a 401. Only [`admin_guard`] rejects, because falling
+/// through is exactly what it wants.
+fn admin_reply(outcome: Result<StatusCode, AdminError>) -> AdminResponse {
+    let (status, body) = match outcome {
+        Ok(status) => (status, String::new()),
+        Err(AdminError::BadRequest(message)) => {
+            log::error!("{}", message);
+            (StatusCode::BAD_REQUEST, message)
+        }
+        Err(AdminError::Internal(e)) => {
+            log::error!("{}", e);
+            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        }
+    };
+    Builder::new()
+        .status(status)
+        .body(body)
+        .expect("a status and a string body are always a valid response")
+}
 
-pub async fn add_user(
-    user: AddUser,
-    config: Arc<Mutex<Config>>,
-) -> Result<impl Reply, warp::Rejection> {
+/// Parses an admin request body, so that a malformed one is answered as a 400 rather than
+/// rejected into the auth route.
+fn parse_body<T: serde::de::DeserializeOwned>(body: &Bytes) -> Result<T, AdminError> {
+    serde_json::from_slice(body)
+        .map_err(|e| AdminError::BadRequest(format!("Could not parse the request body: {}", e)))
+}
+
+pub async fn reload_config(config: Arc<Mutex<Config>>) -> Result<StatusCode, AdminError> {
+    log::info!("Reloading config");
+    config.lock().await.reload().await?;
+    Ok(ADMIN_OK)
+}
+
+/// Applies a change sent by the cli. While the server is running it is the only writer of the
+/// auth file, so the cli hands its edits here rather than editing the file underneath us.
+pub async fn mutate(body: Bytes, config: Arc<Mutex<Config>>) -> Result<StatusCode, AdminError> {
+    let mutation: Mutation = parse_body(&body)?;
     let mut config = config.lock().await;
-    let username = user.username.trim().to_string();
-    if username.is_empty() {
-        log::error!("Empty username");
-        return Err(warp::reject::custom(InvalidUserName));
-    }
-    if let Some(password) = user
-        .password
-        .map(|p| p.to_string())
-        .filter(|p| !p.is_empty())
-    {
-        config
-            .auth_options
-            .remove_password_by_user(username.clone());
-        config.auth_options.add_password(username.clone(), password);
-        log::info!("Added Basic auth for user: {}", username);
-    }
+    log::info!("Applying change from the cli: {}", mutation);
+    config.apply([mutation]).await?;
+    Ok(ADMIN_OK)
+}
 
-    if let Some(token_string) = user.token.map(|t| t.to_string()).filter(|t| !t.is_empty()) {
-        config.auth_options.remove_token(&token_string);
-        config
-            .auth_options
-            .add_token(token_string, username.clone().into());
-        log::info!("Added Bypass token auth for user: {}", username);
-    }
+pub async fn add_user(body: Bytes, config: Arc<Mutex<Config>>) -> Result<StatusCode, AdminError> {
+    let user: AddUser = parse_body(&body)?;
+    let mutations = user.mutations()?;
 
-    if let Some(command) = user.command {
-        config
-            .auth_options
-            .add_command(&username.clone().into(), command);
+    let mut config = config.lock().await;
+    for mutation in &mutations {
+        log::info!("{}", mutation);
     }
-    config.write().await?;
-    log::info!("Stored user details for: {}", username);
+    config.apply(mutations).await?;
+    // 201, not ADMIN_OK: this endpoint predates the cli protocol and its callers expect it.
     Ok(StatusCode::CREATED)
 }
 
@@ -297,4 +429,19 @@ async fn auth(
     };
 
     Ok(result.body(String::new()).unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secrets_compare_by_value_only() {
+        assert!(secret_eq("s3cret", "s3cret"));
+        assert!(!secret_eq("s3cret", "s3crey"));
+        assert!(!secret_eq("s3cret", "s3cre"));
+        assert!(!secret_eq("s3cret", "s3crett"));
+        assert!(!secret_eq("s3cret", ""));
+        assert!(secret_eq("", ""));
+    }
 }

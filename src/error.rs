@@ -6,6 +6,7 @@ pub enum RauthyError {
     Command(String),
     Config(String),
     Regex(String),
+    Client(String),
 }
 
 impl Error for RauthyError {}
@@ -16,6 +17,7 @@ impl Display for RauthyError {
             RauthyError::Command(s) => write!(f, "Command Execution Error: {}", s),
             RauthyError::Config(s) => write!(f, "Config Error: {}", s),
             RauthyError::Regex(s) => write!(f, "Regex Error: {}", s),
+            RauthyError::Client(s) => write!(f, "Client Error: {}", s),
         }
     }
 }

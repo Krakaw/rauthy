@@ -1,8 +1,11 @@
 pub mod auth_options;
 pub mod command;
+pub mod mutation;
 
 use crate::config::auth_options::AuthOptions;
+use crate::config::mutation::Mutation;
 use crate::error::RauthyError;
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 
 #[derive(Clone, Debug)]
@@ -11,12 +14,21 @@ pub struct Config {
     pub message: String,
     pub auth_file: Option<String>,
     pub auth_options: AuthOptions,
+    /// Shared secret required by the admin endpoints. Without one they answer only clients on
+    /// the loopback interface.
+    pub admin_token: Option<String>,
     pub include_user_header: bool,
     pub ignore_ip: bool,
 }
 
 impl Config {
-    pub async fn new() -> Result<Self, RauthyError> {
+    /// Settings only, without reading the auth file.
+    ///
+    /// Separate from [`Config::load`] because the cli needs LISTEN and ADMIN_TOKEN to reach a
+    /// running server, and nothing from disk: when the server is up it owns the file, and a cli
+    /// that refused to run because that file was unreadable would be refusing to use the one
+    /// process still holding good state.
+    pub async fn from_env() -> Result<Self, RauthyError> {
         dotenvy::dotenv().ok();
         let listen_raw = dotenvy::var("LISTEN").unwrap_or("127.0.0.1:3031".to_string());
         let listen: SocketAddr = listen_raw.parse().map_err(|e| {
@@ -24,6 +36,9 @@ impl Config {
         })?;
         let message = dotenvy::var("BASIC_AUTH_MESSAGE").unwrap_or("Rauthy says no!".to_string());
         let auth_file = dotenvy::var("AUTH_FILE").ok();
+        // An empty value is treated as unset, so that ADMIN_TOKEN= cannot become an empty secret
+        // that any client can present.
+        let admin_token = dotenvy::var("ADMIN_TOKEN").ok().filter(|t| !t.is_empty());
         let include_user_header = dotenvy::var("INCLUDE_USER_HEADER")
             .ok()
             .map(|b| b.parse().unwrap_or(false))
@@ -33,37 +48,97 @@ impl Config {
             .map(|b| b.parse().unwrap_or(false))
             .unwrap_or(false);
 
-        let auth_options = Self::load_file(auth_file.clone()).await.unwrap_or_default();
         Ok(Config {
             listen,
             message,
             auth_file,
-            auth_options,
+            auth_options: AuthOptions::default(),
+            admin_token,
             include_user_header,
             ignore_ip,
         })
     }
 
-    pub async fn load_file(auth_file: Option<String>) -> Result<AuthOptions, RauthyError> {
-        if let Some(auth_file) = auth_file {
-            let contents = tokio::fs::read_to_string(auth_file.clone()).await?;
-            Ok(AuthOptions::from_string(contents))
-        } else {
-            Ok(AuthOptions::default())
+    /// Reads the auth file into memory.
+    ///
+    /// A missing file is the normal first run. Anything else - unreadable, malformed - is fatal
+    /// rather than an empty start: the reader is the only writer, so carrying on blank would
+    /// overwrite every credential on the first change.
+    pub async fn load(&mut self) -> Result<(), RauthyError> {
+        let Some(path) = self.auth_file.clone() else {
+            return Ok(());
+        };
+        if let Some(auth_options) = read_auth_file(&path).await? {
+            self.auth_options = auth_options;
         }
+        Ok(())
+    }
+
+    /// Re-reads the auth file, for edits made to it by hand.
+    ///
+    /// Leaves the current options untouched unless the file is read and parsed successfully.
+    /// The server is the only writer, so adopting a default here would not be a stale view for
+    /// one request - the next change would write the empty state over the real file.
+    pub async fn reload(&mut self) -> Result<(), RauthyError> {
+        let Some(path) = self.auth_file.clone() else {
+            return Err(RauthyError::Config(
+                "No AUTH_FILE configured, nothing to reload".to_string(),
+            ));
+        };
+        let Some(auth_options) = read_auth_file(&path).await? else {
+            return Err(RauthyError::Config(format!("{} does not exist", path)));
+        };
+        self.auth_options = auth_options;
+        Ok(())
+    }
+
+    /// Applies `mutations` and persists the result. The single place an edit reaches the auth
+    /// file, whether it arrived over HTTP or from the cli editing the file directly.
+    ///
+    /// Takes a batch so that a request describing several edits reaches disk in one write
+    /// rather than one per edit.
+    pub async fn apply(
+        &mut self,
+        mutations: impl IntoIterator<Item = Mutation>,
+    ) -> Result<(), RauthyError> {
+        for mutation in mutations {
+            mutation.apply(&mut self.auth_options);
+        }
+        self.write().await
     }
 
     pub async fn write(&self) -> Result<(), RauthyError> {
-        if let Some(auth_file) = self.auth_file.clone() {
-            let json = serde_json::to_string(&self.auth_options)?;
-            tokio::fs::write(&auth_file, json)
-                .await
-                .map_err(|_| RauthyError::Config(format!("Error writing to {}", auth_file)))?;
-            log::debug!("Successfully wrote {}", auth_file)
-        } else {
-            log::trace!("No config file configured")
-        }
+        let Some(auth_file) = self.auth_file.as_deref() else {
+            log::trace!("No config file configured");
+            return Ok(());
+        };
+        let json = serde_json::to_string(&self.auth_options)?;
 
+        // Write alongside the target and rename over it, rather than truncating it in place: a
+        // write interrupted half way through would otherwise leave the only record of every
+        // credential in the file truncated and unparseable.
+        let temp = format!("{}.tmp", auth_file);
+        tokio::fs::write(&temp, json)
+            .await
+            .map_err(|e| RauthyError::Config(format!("Error writing to {}: {}", temp, e)))?;
+        tokio::fs::rename(&temp, auth_file)
+            .await
+            .map_err(|e| RauthyError::Config(format!("Error writing to {}: {}", auth_file, e)))?;
+        log::debug!("Successfully wrote {}", auth_file);
         Ok(())
+    }
+}
+
+/// Reads and parses the auth file. `Ok(None)` means it does not exist yet.
+async fn read_auth_file(path: &str) -> Result<Option<AuthOptions>, RauthyError> {
+    match tokio::fs::read_to_string(path).await {
+        Ok(contents) => Ok(Some(AuthOptions::from_json(&contents).map_err(|e| {
+            RauthyError::Config(format!("{} is not valid json: {}", path, e))
+        })?)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(RauthyError::Config(format!(
+            "Error reading {}: {}",
+            path, e
+        ))),
     }
 }

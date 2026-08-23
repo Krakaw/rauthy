@@ -39,6 +39,11 @@ rauthy cmd -u username -c 'echo "my command"'
 ./rauthy
 ```
 
+The subcommands can be run at any time, including while the server is running. When a server is
+listening on `LISTEN` the change is sent to it, so it applies immediately and the server writes
+the auth file; the CLI only writes the file itself when nothing is listening. The server is
+therefore always the sole writer of the file, and never out of step with it.
+
 Configure nginx
 
 ```nginx
@@ -57,6 +62,12 @@ location = /auth {
     proxy_pass_request_headers          on;
 }
 ```
+
+Note that `$request_uri` forwards the visitor's original path, so a request for `/reload` arrives
+at Rauthy on that path. Set `ADMIN_TOKEN` whenever Rauthy sits behind a proxy: the admin endpoints
+(`/reload`, `/mutate`, `POST /user`) then require it in an `x-rauthy-admin` header, and a request
+without it is treated as an ordinary auth check. Without `ADMIN_TOKEN` they accept any client on
+the loopback interface, which includes the proxy.
 
 ### Docker
 
