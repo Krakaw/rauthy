@@ -159,6 +159,9 @@ pub fn command() -> Command {
                ADMIN_TOKEN         Secret required by the admin endpoints, sent as the \
                                    x-rauthy-admin header. Unset, they answer loopback \
                                    clients only\n  \
+               TRUSTED_PROXIES     Comma separated addresses and cidr blocks whose \
+                                   X-Forwarded-For is read. Everyone else is judged by the \
+                                   address they connect from [default: 127.0.0.0/8, ::1]\n  \
                RUST_LOG            Log level: error|warn|info|debug|trace [default: info]\n\
              \n\
              ENDPOINTS:\n  \
@@ -186,8 +189,12 @@ pub fn command() -> Command {
                5. Bypass token in the x-bypass-token header\n  \
                6. Bypass token as the last path segment, e.g. /foo/bar/<token>\n\
              \n\
-             The client IP is taken from http-client-ip, else x-forwarded-for. On any successful \
-             auth other than by IP, that IP is added to the allow list and the user's commands run.\n\
+             The client IP is the address the request arrives from, unless that address is in \
+             TRUSTED_PROXIES - then it is taken from X-Forwarded-For, reading from the right, \
+             where a proxy appends the address it actually saw. A trusted proxy that forwards \
+             no address leaves the request with no IP at all, rather than lending it the \
+             proxy's own. On any successful auth other than by IP, that IP is added to the \
+             allow list and the user's commands run.\n\
              \n\
              EXAMPLES:\n  \
                rauthy                                       Start the server\n  \

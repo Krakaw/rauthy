@@ -6,6 +6,10 @@ services:
       - LISTEN=0.0.0.0:3031
       - BASIC_AUTH_MESSAGE="Rauthy 🦖🛡️ says no!"
       - AUTH_FILE=/root/config/auth.json
+      # Inside a container nothing arrives from loopback, so name whatever fronts rauthy here or
+      # every client shares the address of docker's nat. These are docker's default bridge
+      # ranges; narrow them to your proxy if you know it.
+      - TRUSTED_PROXIES=172.16.0.0/12,192.168.0.0/16
     ports:
       - 3031:3031
     restart: unless-stopped

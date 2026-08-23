@@ -1,9 +1,11 @@
 pub mod auth_options;
 pub mod command;
 pub mod mutation;
+pub mod trusted_proxies;
 
 use crate::config::auth_options::AuthOptions;
 use crate::config::mutation::Mutation;
+use crate::config::trusted_proxies::TrustedProxies;
 use crate::error::RauthyError;
 use hyper::header::HeaderValue;
 use std::io::ErrorKind;
@@ -20,6 +22,8 @@ pub struct Config {
     pub admin_token: Option<String>,
     pub include_user_header: bool,
     pub ignore_ip: bool,
+    /// Whose `X-Forwarded-For` rauthy reads. Nobody else's claim about their own address counts.
+    pub trusted_proxies: TrustedProxies,
 }
 
 impl Config {
@@ -57,6 +61,29 @@ impl Config {
             .ok()
             .map(|b| b.parse().unwrap_or(false))
             .unwrap_or(false);
+        // Loopback by default: a reverse proxy on the same host is the deployment the readme
+        // describes, and it is the only one where believing a forwarding header is not simply
+        // taking the word of whoever sent the request.
+        let trusted_proxies = match dotenvy::var("TRUSTED_PROXIES") {
+            Ok(raw) => TrustedProxies::parse(&raw)?,
+            Err(_) => {
+                // Worth saying out loud, because getting this wrong is quiet. Anything in front
+                // of rauthy that is not on loopback - a proxy on another host, docker's nat -
+                // makes every request arrive from one address, and the first successful auth
+                // puts that one address on the allow list.
+                if !listen.ip().is_loopback() {
+                    log::warn!(
+                        "TRUSTED_PROXIES is not set, so only a proxy on loopback has its \
+                         X-Forwarded-For read; every other request is judged by the address it \
+                         arrives from. If a proxy or a nat sits in front of {}, name it in \
+                         TRUSTED_PROXIES - otherwise its clients all share one address, and the \
+                         first of them to authenticate allow lists the rest.",
+                        listen
+                    );
+                }
+                TrustedProxies::loopback()
+            }
+        };
 
         Ok(Config {
             listen,
@@ -66,6 +93,7 @@ impl Config {
             admin_token,
             include_user_header,
             ignore_ip,
+            trusted_proxies,
         })
     }
 

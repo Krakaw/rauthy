@@ -11,7 +11,6 @@ use crate::server::AuthenticationType::{
 use bytes::Bytes;
 use serde::Deserialize;
 use std::net::{IpAddr, SocketAddr};
-use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use warp::filters::path::Tail;
@@ -183,30 +182,18 @@ pub async fn start(config: Config) -> Result<(), RauthyError> {
 /// url space than it means to hands out that `200` without asking anyone.
 fn routes(config: Config) -> impl Filter<Extract = impl Reply, Error = Rejection> + Clone {
     let admin_token = config.admin_token.clone();
+    let trusted_proxies = config.trusted_proxies.clone();
     let config = Arc::new(Mutex::new(config));
     let config = warp::any().map(move || Arc::clone(&config));
 
-    let ips = warp::header::headers_cloned().map(|headers: HeaderMap| {
-        if headers.contains_key("http-client-ip") {
-            headers
-                .get("http-client-ip")
-                .map(|h| h.to_str().unwrap_or(""))
-                .filter(|s| !s.is_empty())
-                .map(IpAddr::from_str)
-                .filter(|ip| ip.is_ok())
-                .map(|ip| ip.unwrap())
-        } else if headers.contains_key("x-forwarded-for") {
-            headers
-                .get("x-forwarded-for")
-                .map(|h| h.to_str().unwrap_or(""))
-                .filter(|s| !s.is_empty())
-                .map(IpAddr::from_str)
-                .filter(|ip| ip.is_ok())
-                .map(|ip| ip.unwrap())
-        } else {
-            None
-        }
-    });
+    // Who the request is *from*, which is a different question from who it says it is from. The
+    // forwarding header is read only when the peer is a proxy the operator named, because an
+    // address on the allow list needs no credentials - see config::trusted_proxies.
+    let ips = warp::addr::remote()
+        .and(warp::header::headers_cloned())
+        .map(move |peer: Option<SocketAddr>, headers: HeaderMap| {
+            trusted_proxies.client_ip(peer, &headers)
+        });
 
     // Every named route ends its path. `warp::path` matches one *segment* and leaves the rest to
     // whatever comes next, so without this `/status/private` is the status route - answering an
@@ -495,6 +482,7 @@ async fn auth(
 mod tests {
     use super::*;
     use crate::config::auth_options::AuthOptions;
+    use crate::config::trusted_proxies::TrustedProxies;
 
     const ADMIN_TOKEN: &str = "admin-secret";
 
@@ -512,6 +500,7 @@ mod tests {
             admin_token: Some(ADMIN_TOKEN.to_string()),
             include_user_header: true,
             ignore_ip: false,
+            trusted_proxies: TrustedProxies::loopback(),
         }
     }
 
@@ -580,6 +569,48 @@ mod tests {
             .await;
         assert_eq!(answered.status(), StatusCode::OK);
         assert!(!answered.headers().contains_key("X-Rauthy-User"));
+    }
+
+    /// The allow list is checked before any credential, so an address on it is a credential.
+    /// Believing a header about which address that is means believing whoever sent the header.
+    #[tokio::test]
+    async fn a_forwarded_address_is_read_only_from_a_proxy_we_were_told_about() {
+        let mut config = test_config();
+        config
+            .auth_options
+            .add_ip_and_user("8.8.8.8".parse().unwrap(), None);
+        let filter = routes(config);
+
+        // Straight at rauthy, claiming to be the allow listed address.
+        let spoofed = warp::test::request()
+            .remote_addr("203.0.113.9:5000".parse().unwrap())
+            .header("x-forwarded-for", "8.8.8.8")
+            .path("/private")
+            .reply(&filter)
+            .await;
+        assert_eq!(spoofed.status(), StatusCode::UNAUTHORIZED);
+
+        // The same claim from the loopback proxy, which is trusted - and which appends the
+        // address it actually saw, so the rightmost entry is the one that counts.
+        let forwarded = warp::test::request()
+            .remote_addr("127.0.0.1:5000".parse().unwrap())
+            .header("x-forwarded-for", "8.8.8.8")
+            .path("/private")
+            .reply(&filter)
+            .await;
+        assert_eq!(forwarded.status(), StatusCode::OK);
+
+        let appended_to = warp::test::request()
+            .remote_addr("127.0.0.1:5000".parse().unwrap())
+            .header("x-forwarded-for", "8.8.8.8, 203.0.113.9")
+            .path("/private")
+            .reply(&filter)
+            .await;
+        assert_eq!(
+            appended_to.status(),
+            StatusCode::UNAUTHORIZED,
+            "the client wrote the left of the header; nginx appended the right"
+        );
     }
 
     #[tokio::test]

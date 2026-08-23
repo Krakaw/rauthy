@@ -41,6 +41,10 @@ Environment=RUST_LOG=info
 #Environment=BASIC_AUTH_MESSAGE=Rauthy says no!
 #Environment=INCLUDE_USER_HEADER=false
 #Environment=IGNORE_IP=false
+# Whose X-Forwarded-For is believed; everyone else is judged by the address they connect from.
+# The default is loopback, which is right for a reverse proxy on this host. Set it if the proxy
+# is elsewhere, or its clients all share its address once one of them authenticates.
+#Environment=TRUSTED_PROXIES=127.0.0.0/8,::1
 # Set this if anything but a loopback client can reach LISTEN - a reverse proxy forwarding the
 # original request path counts. Keep it out of this world-readable unit; put it in the
 # EnvironmentFile below, mode 0600.

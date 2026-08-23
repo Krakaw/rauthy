@@ -63,6 +63,13 @@ location = /auth {
 }
 ```
 
+`$proxy_add_x_forwarded_for` matters: it appends the address nginx actually saw to whatever the
+visitor sent, so the rightmost entry is the true one. Rauthy reads that header only from an
+address in `TRUSTED_PROXIES` (loopback by default) and reads it from the right — a visitor cannot
+name their own IP and land on the allow list. If your proxy is not on this host, or Rauthy runs in
+a container, set `TRUSTED_PROXIES` to the proxy's address or network; otherwise every request
+arrives from that one address and the first successful auth allow-lists everyone behind it.
+
 Note that `$request_uri` forwards the visitor's original path, so a request for `/reload` arrives
 at Rauthy on that path. Set `ADMIN_TOKEN` whenever Rauthy sits behind a proxy: the admin endpoints
 (`/reload`, `/mutate`, `POST /user`) then require it in an `x-rauthy-admin` header, and a request
