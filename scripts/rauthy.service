@@ -44,6 +44,8 @@ Environment=RUST_LOG=info
 # How long an allow list entry lasts (30d, 12h, 90m, 45s, or seconds). Unset, entries never
 # expire - which means an address that changes hands keeps its access.
 #Environment=IP_TTL=30d
+# How many allow list entries to keep, oldest dropped first. Unset, as many as arrive.
+#Environment=MAX_ALLOWED_IPS=10000
 # Where GET /status is served. Its own socket, never LISTEN - on LISTEN it would be a path that
 # answers 200 with no credentials, which is how nginx is told to serve a request.
 #Environment=HEALTH_LISTEN=127.0.0.1:3032

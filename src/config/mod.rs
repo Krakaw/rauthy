@@ -43,6 +43,12 @@ pub struct Config {
     pub trusted_proxies: TrustedProxies,
     /// How long an allow list entry lasts. `None` - the default - is for ever.
     pub ip_ttl: Option<Duration>,
+    /// How many allow list entries to keep. `None` - the default - is as many as arrive.
+    ///
+    /// Every new address is an entry, and every entry is rewritten with the whole file on the
+    /// auth path, so an unbounded list is unbounded work per request as well as unbounded disk.
+    /// Reaching it costs somebody their entry, which is why it is off unless asked for.
+    pub max_allowed_ips: Option<usize>,
 }
 
 impl Config {
@@ -53,11 +59,28 @@ impl Config {
     /// that refused to run because that file was unreadable would be refusing to use the one
     /// process still holding good state.
     pub async fn from_env() -> Result<Self, RauthyError> {
-        dotenvy::dotenv().ok();
+        // Named, because it is read from the *working directory* - which in the container is the
+        // state directory rauthy itself writes. Anything that can put a file there can change
+        // TRUSTED_PROXIES or ADMIN_TOKEN at the next restart, so which file was read is worth
+        // being able to see.
+        if let Ok(path) = dotenvy::dotenv() {
+            log::debug!("Read settings from {}", path.display());
+        }
         let listen_raw = dotenvy::var("LISTEN").unwrap_or("127.0.0.1:3031".to_string());
         let listen: SocketAddr = listen_raw.parse().map_err(|e| {
             RauthyError::Config(format!("Invalid LISTEN address {:?}: {}", listen_raw, e))
         })?;
+        if !listen.ip().is_loopback() {
+            // Not a warning: binding every interface is what a container has to do, and the
+            // published port is what decides who can reach it. Worth stating once all the same.
+            log::info!(
+                "{} is not loopback, and rauthy speaks plain http - a basic auth password crosses \
+                 the wire as one. That is fine where the only thing that can reach it is a proxy \
+                 on this host, which a container port published to 127.0.0.1 is. Put tls in front \
+                 of it otherwise.",
+                listen
+            );
+        }
         let message = dotenvy::var("BASIC_AUTH_MESSAGE").unwrap_or("Rauthy says no!".to_string());
         // The message is quoted into the WWW-Authenticate header of every 401, so a value a
         // header cannot carry is refused here. Failing to start is something the operator sees;
@@ -132,6 +155,20 @@ impl Config {
             None => log::debug!("IP_TTL is not set, so allow list entries never expire"),
         }
 
+        let max_allowed_ips = match dotenvy::var("MAX_ALLOWED_IPS") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                let max = raw.trim().parse::<usize>().ok().filter(|max| *max > 0);
+                Some(max.ok_or_else(|| {
+                    RauthyError::Config(format!(
+                        "MAX_ALLOWED_IPS {:?} is not a positive whole number. Leave it unset to \
+                         keep as many entries as arrive; IGNORE_IP=true is how to ask for none.",
+                        raw
+                    ))
+                })?)
+            }
+            _ => None,
+        };
+
         Ok(Config {
             listen,
             message,
@@ -144,6 +181,7 @@ impl Config {
             health_listen,
             trusted_proxies,
             ip_ttl,
+            max_allowed_ips,
         })
     }
 

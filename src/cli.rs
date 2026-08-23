@@ -13,6 +13,11 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Infallible: every argument is validated by the spec in [`command`], so a value read here is
 /// already a parsed `IpAddr` or `Regex`, and clap has enforced that exactly one action was asked
 /// for. Bad input is reported by clap as a usage error, before this is reached.
+/// Whether the arguments asked for a healthcheck rather than a change or a server.
+pub fn is_healthcheck(matches: &ArgMatches) -> bool {
+    matches!(matches.subcommand(), Some(("healthcheck", _)))
+}
+
 pub fn mutation_from(matches: &ArgMatches) -> Option<Mutation> {
     match matches.subcommand() {
         Some(("user", matches)) => Some(user_mutation(matches)),
@@ -160,6 +165,8 @@ pub fn command() -> Command {
                IGNORE_IP           Never auto-authorize by client IP [default: false]\n  \
                IP_TTL              How long an allow list entry lasts, as 30d/12h/90m/45s or \
                                    a number of seconds. Unset, entries never expire\n  \
+               MAX_ALLOWED_IPS     How many allow list entries to keep, oldest dropped first. \
+                                   Unset, as many as arrive\n  \
                ADMIN_TOKEN         Secret required by the admin endpoints, sent as the \
                                    x-rauthy-admin header. Unset, rauthy generates one and \
                                    writes it to $AUTH_FILE.admin (0600), which is where the \
@@ -381,6 +388,15 @@ pub fn command() -> Command {
                         .help(
                             "Clear all commands for this user if supplied otherwise all commands",
                         ),
+                ),
+        )
+        .subcommand(
+            Command::new("healthcheck")
+                .about("Ask the health endpoint whether the server is up")
+                .long_about(
+                    "Asks GET /status on $HEALTH_LISTEN and exits 0 if it answers, non-zero \
+                     otherwise. This is what the container HEALTHCHECK runs, so that the image \
+                     does not have to carry a general purpose http client for the purpose.",
                 ),
         )
         .subcommand(

@@ -13,6 +13,7 @@ use crate::server::throttle::{Guess, Throttle};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -186,9 +187,15 @@ impl AuthenticationType {
 const MAX_ADMIN_BODY: u64 = 64 * 1024;
 
 /// Comparison that does not return early, so a wrong token cannot be discovered a byte at a time.
+///
+/// Over digests rather than over the secrets themselves, so that the comparison is a fixed width.
+/// Testing the lengths first - which is what this used to start with - answers "how long is it"
+/// before the caller has a single byte right, and there are far fewer lengths than secrets. An
+/// early exit while comparing two hashes gives nothing away: turning a difference there into a
+/// fact about the input would take a preimage.
 fn secret_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    let (a, b) = (Sha256::digest(a.as_bytes()), Sha256::digest(b.as_bytes()));
+    a.iter().zip(&b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// All that may be said in a log about something a caller offered as a credential.
@@ -366,6 +373,7 @@ fn routes(config: Config) -> impl Filter<Extract = impl Reply, Error = Rejection
     let reload_route = warp::path("reload")
         .and(warp::path::end())
         .and(admin_guard(admin_token.clone()))
+        .and(warp::addr::remote())
         .and(config.clone())
         .then(reload_config)
         .map(admin_reply);
@@ -375,6 +383,7 @@ fn routes(config: Config) -> impl Filter<Extract = impl Reply, Error = Rejection
         .and(admin_guard(admin_token.clone()))
         .and(json_content_type())
         .and(warp::body::content_length_limit(MAX_ADMIN_BODY))
+        .and(warp::addr::remote())
         .and(warp::body::bytes())
         .and(config.clone())
         .then(mutate)
@@ -385,6 +394,7 @@ fn routes(config: Config) -> impl Filter<Extract = impl Reply, Error = Rejection
         .and(admin_guard(admin_token))
         .and(json_content_type())
         .and(warp::body::content_length_limit(MAX_ADMIN_BODY))
+        .and(warp::addr::remote())
         .and(warp::body::bytes())
         .and(config.clone())
         .then(add_user)
@@ -482,35 +492,74 @@ fn parse_body<T: serde::de::DeserializeOwned>(body: &Bytes) -> Result<T, AdminEr
         .map_err(|e| AdminError::BadRequest(format!("Could not parse the request body: {}", e)))
 }
 
-pub async fn reload_config(config: Arc<Mutex<Config>>) -> Result<StatusCode, AdminError> {
-    log::info!("Reloading config");
+/// How an admin request names its caller in the log.
+///
+/// Every one of these changes what rauthy will let in, and until now the log said what changed
+/// and never who asked. The peer address is all there is to say - a request that got this far
+/// presented the secret, and the secret is the same one whoever holds it always presents.
+fn asked_by(peer: Option<SocketAddr>) -> String {
+    match peer {
+        Some(peer) => peer.ip().to_string(),
+        None => "an unknown address".to_string(),
+    }
+}
+
+pub async fn reload_config(
+    peer: Option<SocketAddr>,
+    config: Arc<Mutex<Config>>,
+) -> Result<StatusCode, AdminError> {
+    log::info!("Reloading config, asked by {}", asked_by(peer));
     config.lock().await.reload().await?;
     Ok(ADMIN_OK)
 }
 
 /// Applies a change sent by the cli. While the server is running it is the only writer of the
 /// auth file, so the cli hands its edits here rather than editing the file underneath us.
-pub async fn mutate(body: Bytes, config: Arc<Mutex<Config>>) -> Result<StatusCode, AdminError> {
+pub async fn mutate(
+    peer: Option<SocketAddr>,
+    body: Bytes,
+    config: Arc<Mutex<Config>>,
+) -> Result<StatusCode, AdminError> {
     let mutation: Mutation = parse_body(&body)?;
     permitted(std::slice::from_ref(&mutation))?;
     let mut config = config.lock().await;
-    log::info!("Applying change from the cli: {}", mutation);
+    log::info!("Applying change from {}: {}", asked_by(peer), mutation);
     config.apply([mutation]).await?;
     Ok(ADMIN_OK)
 }
 
-pub async fn add_user(body: Bytes, config: Arc<Mutex<Config>>) -> Result<StatusCode, AdminError> {
+pub async fn add_user(
+    peer: Option<SocketAddr>,
+    body: Bytes,
+    config: Arc<Mutex<Config>>,
+) -> Result<StatusCode, AdminError> {
     let user: AddUser = parse_body(&body)?;
     let mutations = user.mutations()?;
     permitted(&mutations)?;
 
     let mut config = config.lock().await;
     for mutation in &mutations {
-        log::info!("{}", mutation);
+        log::info!("Applying change from {}: {}", asked_by(peer), mutation);
     }
     config.apply(mutations).await?;
     // 201, not ADMIN_OK: this endpoint predates the cli protocol and its callers expect it.
     Ok(StatusCode::CREATED)
+}
+
+/// Persists the auth file, saying so loudly if it cannot.
+///
+/// Never fails the request. By the time this is reached the decision has already been made - on
+/// credentials that checked out, or on an entry already dropped from memory - so a full disk
+/// would turn "you are who you say you are" into a 500, which nginx reads as no. What is actually
+/// lost when this fails is memory of the change across a restart, and that is worth an error in
+/// the log rather than a closed door.
+async fn persist(config: &Config) {
+    if let Err(e) = config.write().await {
+        log::error!(
+            "Could not write the auth file, so this change is lost if rauthy restarts: {}",
+            e
+        );
+    }
 }
 
 /// The reply that asks for credentials. The only thing a caller learns from it is that they are
@@ -664,7 +713,7 @@ async fn auth(
         if let Some(ttl) = config.ip_ttl
             && config.auth_options.expire_ips(ttl, now_seconds())
         {
-            config.write().await?;
+            persist(&config).await;
         }
 
         Candidates::gather(&config, &offered, client_ip, counted_against, &throttle)
@@ -708,10 +757,20 @@ async fn auth(
         let mut config = config.lock().await;
         // Only when it actually adds something: otherwise every request by an already known
         // user rewrites the whole auth file, on the auth path, holding the lock.
-        if let Some(client_ip) = client_ip
+        //
+        // And not at all when IGNORE_IP is set. That flag used to guard only the *check*, so an
+        // operator who had turned ip auth off went on quietly accumulating a list of every
+        // address that ever authenticated - and the day anybody turned the flag back on, all of
+        // it became live authorization at once. `rauthy ip -a` still works: an edit asked for
+        // explicitly is not this.
+        if !config.ignore_ip
+            && let Some(client_ip) = client_ip
             && config.auth_options.add_ip_and_user(client_ip, Some(&user))
         {
-            config.write().await?;
+            if let Some(max) = config.max_allowed_ips {
+                config.auth_options.cap_ips(max);
+            }
+            persist(&config).await;
             log::info!(
                 "Successful Authentication for '{}' from '{}' - adding ip to allow list",
                 user,
@@ -734,11 +793,20 @@ async fn auth(
             Unauthenticated => {
                 if guessing {
                     throttle.record_failure(ip, Guess::Credential);
+                    // At info, not debug. This is the event an operator wants in the journal, and
+                    // a default RUST_LOG=info used to record nothing about a guesser until the
+                    // throttle finally caught them - by which point what led up to it was gone.
+                    log::info!("Wrong credentials from {} for host {:?}", ip, host);
                 }
                 if candidates.path_checked {
                     throttle.record_failure(ip, Guess::PathSegment);
                 }
             }
+            // An address on the allow list is not offering a credential, so a request from it is
+            // neither a right guess nor a wrong one. Treating it as right would hand everyone
+            // behind a shared address an unlimited budget for guessing at other people's
+            // passwords, since every request any of them makes would clear the count.
+            ClientIp => {}
             _ => throttle.record_success(ip),
         }
     }
@@ -798,6 +866,7 @@ mod tests {
             health_listen: None,
             trusted_proxies: TrustedProxies::loopback(),
             ip_ttl: None,
+            max_allowed_ips: None,
         }
     }
 

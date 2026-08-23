@@ -8,11 +8,18 @@ on:
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+  schedule:
+    # The advisory job below is only worth having if it runs when an advisory appears rather than
+    # when somebody happens to push. Mondays, early.
+    - cron: '17 6 * * 1'
 
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
 
+# Actions are pinned by commit rather than by tag. A tag is whatever its author last pointed it
+# at, and these run with a token that can write packages - `@v4` is a promise from somebody else
+# that they will not change what it means. The comment after each one is the tag it was at.
 jobs:
 
   # The image built below is only worth pushing if this passed. Nothing ran these before, so a
@@ -23,9 +30,9 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/registry
@@ -39,9 +46,32 @@ jobs:
       - name: Test
         run: cargo test
 
+  # Dependabot's alerts on this repository sat at 24 open for long enough that every one of them
+  # had been fixed by an ordinary dependency bump and nobody noticed - stale alerts on a page no
+  # one visits are the same as no alerts. This fails the build instead.
+  audit:
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Cache cargo-audit
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: ${{ runner.os }}-cargo-audit
+      - name: Install cargo-audit
+        run: which cargo-audit || cargo install cargo-audit --locked
+      # Vulnerabilities fail; unmaintained and yanked crates are reported and do not, because
+      # neither is something this repository can act on the day it appears. Add `--ignore RUSTSEC-…`
+      # here, with a reason, for anything knowingly accepted.
+      - name: Audit
+        run: cargo audit
+
   build:
 
-    needs: check
+    needs: [check, audit]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -50,14 +80,14 @@ jobs:
     steps:
       -
         name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       -
         name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       -
         name: Log in to Container Registry
         if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -65,7 +95,7 @@ jobs:
       -
         name: Extract metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
@@ -73,11 +103,11 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
       -
         name: Build and push
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
         with:
           context: .
           platforms: linux/amd64
-          push: ${{ github.event_name != 'pull_request' }}
+          push: ${{ github.event_name != 'pull_request' && github.event_name != 'schedule' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha

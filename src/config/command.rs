@@ -12,6 +12,15 @@ use tokio::time::timeout;
 /// purpose of a bound is to stop a command that will never finish from holding a slot forever.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The environment a command is given, beyond what it is told about the user.
+///
+/// Everything else is cleared. Rauthy's own environment holds ADMIN_TOKEN, and whatever else is
+/// in a .env or a systemd EnvironmentFile, and the command runs as the user who can read the auth
+/// file - so a command handed the whole environment is a way to read every secret rauthy has. A
+/// command that needs something else can be given it in the command string, where the operator
+/// writing it can see what they are handing over.
+const INHERITED: [&str; 4] = ["PATH", "HOME", "LANG", "TZ"];
+
 /// How many commands may be running at once, across every user.
 ///
 /// Commands are started and not waited for, which is what keeps them off the auth path - but it
@@ -52,7 +61,7 @@ impl UserCommand {
                 return;
             };
             log::debug!("Running `{}` for {}", command, user);
-            if let Err(e) = command.run().await {
+            if let Err(e) = command.run(&user).await {
                 // Loud, because nothing else notices. The result reaches no response and no
                 // caller, so a command that silently fails looks exactly like one that worked.
                 log::error!("Command `{}` for {} failed: {}", command, user, e);
@@ -60,13 +69,24 @@ impl UserCommand {
         });
     }
 
-    async fn run(&self) -> Result<(), RauthyError> {
+    async fn run(&self, user: &Username) -> Result<(), RauthyError> {
         // Through a shell, so a command means what it says and what `Display` prints: with its
         // arguments, its quoting, its redirections. Passing the whole string to `Command::new`
         // looked for a program whose *name* contained the spaces and the arguments, which is why
         // every example in the readme did nothing at all.
         let mut command = Command::new("sh");
         command.arg("-c").arg(&self.command);
+        command.env_clear();
+        for name in INHERITED {
+            if let Ok(value) = std::env::var(name) {
+                command.env(name, value);
+            }
+        }
+        // Who authenticated, which until now a command could only know if the operator had baked
+        // it into the string - and could not know at all for a command shared by several users.
+        // An environment variable rather than an argument, so it is never part of what `sh -c`
+        // parses.
+        command.env("RAUTHY_USER", user.to_string());
         if let Some(current_dir) = &self.path {
             command.current_dir(current_dir);
         }
@@ -127,7 +147,7 @@ mod tests {
         let marker = dir.join("ran.txt");
 
         command(&format!("echo \"my command\" > {}", marker.display()))
-            .run()
+            .run(&"alice".into())
             .await
             .unwrap();
         assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "my command");
@@ -135,20 +155,61 @@ mod tests {
         // and `path` is where it runs
         let mut relative = command("echo here > relative.txt");
         relative.path = Some(dir.display().to_string());
-        relative.run().await.unwrap();
+        relative.run(&"alice".into()).await.unwrap();
         assert!(dir.join("relative.txt").exists());
 
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A command runs as the user who can read the auth file, so handing it rauthy's environment
+    /// hands it every secret rauthy was started with.
+    #[tokio::test]
+    async fn a_command_is_not_given_rauthys_environment() {
+        let dir = std::env::temp_dir().join("rauthy-command-env-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("env.txt");
+
+        // SAFETY: single-threaded section of a test that owns this variable name.
+        unsafe { std::env::set_var("ADMIN_TOKEN", "the-secret-nobody-should-see") };
+
+        command(&format!(
+            "echo \"admin=[$ADMIN_TOKEN] user=[$RAUTHY_USER] path=[${{PATH:+set}}]\" > {}",
+            out.display()
+        ))
+        .run(&"alice".into())
+        .await
+        .unwrap();
+
+        let written = fs::read_to_string(&out).unwrap();
+        assert!(
+            written.contains("admin=[]"),
+            "the command could read ADMIN_TOKEN: {}",
+            written
+        );
+        assert!(written.contains("user=[alice]"), "{}", written);
+        assert!(
+            written.contains("path=[set]"),
+            "a command still needs to be able to find programs: {}",
+            written
+        );
+
+        unsafe { std::env::remove_var("ADMIN_TOKEN") };
         fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The result reaches nobody, so a failure that is not logged is a failure nobody sees.
     #[tokio::test]
     async fn a_command_that_fails_says_why() {
-        let refused = command("exit 3").run().await.unwrap_err().to_string();
+        let refused = command("exit 3")
+            .run(&"alice".into())
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(refused.contains("exit"), "{}", refused);
 
         let complained = command("echo the reason >&2; exit 1")
-            .run()
+            .run(&"alice".into())
             .await
             .unwrap_err()
             .to_string();

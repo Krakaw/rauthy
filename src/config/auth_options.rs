@@ -335,6 +335,41 @@ impl AuthOptions {
         self.ip_granted.clear();
     }
 
+    /// Drops the oldest allow list entries until at most `max` are left, and says whether it
+    /// dropped any.
+    ///
+    /// A count rather than an age, so it is a different question from [`Self::expire_ips`] and
+    /// gets a different answer about entries with no grant time. Expiry leaves those alone
+    /// because picking an age for them out of the air is not rauthy's to do; a cap has no such
+    /// luxury - something has to go, and an entry from a file old enough to predate grant times
+    /// is the oldest thing here by any reading. The alternative is refusing to record new
+    /// addresses, which locks out the person authenticating rather than the person who left.
+    pub fn cap_ips(&mut self, max: usize) -> bool {
+        if self.ips.len() <= max {
+            return false;
+        }
+        let mut by_age: Vec<(u64, IpAddr)> = self
+            .ips
+            .keys()
+            .map(|ip| (self.ip_granted.get(ip).copied().unwrap_or(0), *ip))
+            .collect();
+        // Address as the tiebreak, so two entries granted in the same second are not evicted in
+        // whichever order the map happened to iterate in.
+        by_age.sort_unstable();
+
+        let over = self.ips.len() - max;
+        for (_, ip) in by_age.into_iter().take(over) {
+            log::info!(
+                "Allow list is at its limit of {}, dropping the oldest entry: {}",
+                max,
+                ip
+            );
+            self.ips.remove(&ip);
+            self.ip_granted.remove(&ip);
+        }
+        true
+    }
+
     /// Drops every address granted longer ago than `ttl`, and says whether it dropped any.
     ///
     /// An address with no grant time recorded is left alone. Those come from an auth file written
@@ -576,6 +611,31 @@ mod tests {
         assert!(!opts.ip_granted.contains_key(&stale), "and its grant time");
         // nothing left to expire
         assert!(!opts.expire_ips(ttl, now));
+    }
+
+    #[test]
+    fn the_allow_list_gives_up_its_oldest_entries_when_it_is_full() {
+        let mut opts = AuthOptions::default();
+        let ip = |n: u8| -> IpAddr { format!("10.0.0.{}", n).parse().unwrap() };
+        for n in 1..=4 {
+            opts.add_ip_and_user(ip(n), None);
+            opts.ip_granted.insert(ip(n), u64::from(n) * 100);
+        }
+        // and one from a file old enough to have no grant time at all
+        opts.ips.insert(ip(9), vec!["alice".into()]);
+
+        // five entries, room for three: the two oldest go
+        assert!(opts.cap_ips(3));
+        assert_eq!(opts.ips.len(), 3);
+        assert!(!opts.ips.contains_key(&ip(9)), "no age reads as the oldest");
+        assert!(!opts.ips.contains_key(&ip(1)));
+        assert!(opts.ips.contains_key(&ip(2)));
+        assert!(opts.ips.contains_key(&ip(3)));
+        assert!(opts.ips.contains_key(&ip(4)));
+        assert!(!opts.ip_granted.contains_key(&ip(1)), "and its grant time");
+
+        assert!(!opts.cap_ips(3), "already inside the limit");
+        assert!(!opts.cap_ips(99));
     }
 
     /// An auth file written before rauthy recorded grant times has entries with no age at all.

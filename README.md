@@ -83,6 +83,11 @@ and writes it to `$AUTH_FILE.admin` with mode `0600`. The CLI reads it from ther
 `rauthy user -u alice -p ...` against a running server works as before. Set `ADMIN_TOKEN` yourself
 only when something off this host has to reach those endpoints.
 
+Commands registered with `rauthy cmd` no longer inherit Rauthy's environment — they get `PATH`,
+`HOME`, `LANG`, `TZ` and a `RAUTHY_USER` naming whoever authenticated, and nothing else. Rauthy's
+own environment holds `ADMIN_TOKEN`, so a command handed all of it was a way to read every secret
+Rauthy was started with.
+
 Rauthy no longer serves `GET /status` on `LISTEN`. It answered `200` with no credentials, and
 because nginx reads any 2xx as "serve it", `https://yoursite/status` was an unauthenticated way
 past the gate on every site Rauthy guarded. Set `HEALTH_LISTEN` to give the health endpoint a
@@ -119,6 +124,13 @@ as `base64("user:pass")` and tokens verbatim; it is upgraded in place the first 
 reads it and nobody has to re-enrol, but **any backup or snapshot of the old file is still a copy of
 every password and token**. A new bypass token must be at least 24 characters: it's looked up by
 value and never expires, so its length is the only work a guesser has to do.
+
+Set `MAX_ALLOWED_IPS` to bound the list. Every new address is an entry and every entry is rewritten
+with the whole file on the auth path, so an unbounded list is unbounded work per request as well as
+unbounded disk. Reaching the limit drops the oldest entries, whose owners authenticate again.
+`IGNORE_IP=true` now also stops entries being *recorded* — it used to guard only the check, so an
+operator who had turned IP auth off went on quietly collecting a list that would all become live
+the day anyone turned it back on.
 
 `rauthy user -u alice -D` removes a user completely — password, tokens, commands, and the allow-list
 entries they hold. That last part is why it exists: an allow-listed address needs no credentials at

@@ -6,9 +6,8 @@ COPY . .
 RUN cargo build --release --locked
 
 FROM debian:bookworm-slim
-# curl is here for the healthcheck below and in docker-compose.yml.
-RUN apt-get update && apt-get install -y --no-install-recommends curl \
-    && rm -rf /var/lib/apt/lists/*
+# Nothing installed. `rauthy healthcheck` does what curl was here for, and a general purpose http
+# client is a useful thing for an attacker to find on a host they have just got execution on.
 
 # Not root. Rauthy runs whatever `rauthy cmd` was given on every successful auth, so the account
 # it runs as is the blast radius of a mistake in that command or of anyone who can register one.
@@ -28,5 +27,5 @@ ENV AUTH_FILE=/var/lib/rauthy/auth.json
 ENV HEALTH_LISTEN=127.0.0.1:3032
 EXPOSE 3031
 HEALTHCHECK --interval=30s --timeout=10s --retries=3 \
-    CMD curl -f http://127.0.0.1:3032/status || exit 1
+    CMD ["rauthy", "healthcheck"]
 CMD ["rauthy"]

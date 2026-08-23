@@ -20,6 +20,9 @@ async fn main() -> Result<(), RauthyError> {
     let matches = cli::command().get_matches();
 
     let mut config = Config::from_env().await?;
+    if cli::is_healthcheck(&matches) {
+        return client::healthcheck(config.health_listen).await;
+    }
     match cli::mutation_from(&matches) {
         Some(mutation) => deliver(&mut config, mutation).await,
         None => {

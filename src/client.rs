@@ -34,6 +34,51 @@ fn dial_address(listen: SocketAddr) -> SocketAddr {
     }
 }
 
+/// Asks the health endpoint whether the server is up, for a container healthcheck.
+///
+/// Here rather than in a `curl` the image installs: a healthcheck is the only reason that binary
+/// was in the runtime image at all, and a general purpose http client is a useful thing to find
+/// on a host you have just got execution on.
+pub async fn healthcheck(health_listen: Option<SocketAddr>) -> Result<(), RauthyError> {
+    let Some(address) = health_listen.map(dial_address) else {
+        return Err(RauthyError::Client(
+            "HEALTH_LISTEN is not set, so there is no health endpoint to ask".to_string(),
+        ));
+    };
+
+    tokio::time::timeout(TIMEOUT, async {
+        let stream = TcpStream::connect(address)
+            .await
+            .map_err(|e| RauthyError::Client(format!("Could not connect to {}: {}", address, e)))?;
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|e| RauthyError::Client(e.to_string()))?;
+        tokio::spawn(connection);
+
+        let request = Request::builder()
+            .method("GET")
+            .uri("/status")
+            .header("host", address.to_string())
+            .body(Full::new(Bytes::new()))
+            .map_err(|e| RauthyError::Client(e.to_string()))?;
+        let status = sender
+            .send_request(request)
+            .await
+            .map_err(|e| RauthyError::Client(e.to_string()))?
+            .status();
+
+        match status.is_success() {
+            true => Ok(()),
+            false => Err(RauthyError::Client(format!(
+                "{} answered /status with {}",
+                address, status
+            ))),
+        }
+    })
+    .await
+    .map_err(|_| RauthyError::Client(format!("Timed out asking {}", address)))?
+}
+
 /// Hands `mutation` to a running server so that it, and only it, writes the auth file.
 pub async fn send(
     listen: SocketAddr,
@@ -91,8 +136,9 @@ async fn exchange(
         .uri(format!("/{}", MUTATE_PATH))
         .header("host", addr.to_string())
         .header("content-type", "application/json");
-    // Without a token the server accepts admin requests from loopback clients only, which is
-    // where we already are in the usual case of the cli running alongside the server.
+    // There is no way in without this. Unset, `Config::from_env` will have read the secret rauthy
+    // generated for itself from beside the auth file - which the cli can do because it runs on
+    // the same host as the same user, and which is exactly what nothing else can do.
     if let Some(token) = admin_token {
         request = request.header(ADMIN_HEADER, token);
     }
@@ -136,7 +182,8 @@ fn interpret(addr: SocketAddr, status: StatusCode, body: String) -> Result<Deliv
     // comes back as an auth response. Name the likely cause instead of reporting a bare 401.
     let hint = if status == StatusCode::UNAUTHORIZED || status == StatusCode::OK {
         format!(
-            "; {} did not accept it as an admin request - check ADMIN_TOKEN",
+            "; {} did not accept it as an admin request - check ADMIN_TOKEN, or that this user \
+             can read $AUTH_FILE.admin",
             addr
         )
     } else {
