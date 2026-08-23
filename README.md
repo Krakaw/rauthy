@@ -99,6 +99,17 @@ docker build -t rauthy:latest .
 docker-compose up
 ```
 
+The image runs as a non-root `rauthy` user (uid 999) whose home, `/var/lib/rauthy`, is the state
+directory — see the comment in `docker-compose.yml` if you are moving an existing volume over from
+`/root/config`.
+
+`docker-compose.yml` ships with `IGNORE_IP=true`, and you want it that way until a reverse proxy
+is in front. Nothing reaches the container except through Docker's NAT, so every client arrives as
+the gateway's address: with IP auth on, the first successful password or token auth allow-lists
+that one address and everyone else is then authorized with no credentials at all. Put a proxy in
+front, set `TRUSTED_PROXIES` to the address it connects from so Rauthy reads its
+`X-Forwarded-For`, and only then turn IP auth back on.
+
 ### systemd
 
 `scripts/rauthy.service` is an example unit for running rauthy as a service. It keeps the auth file

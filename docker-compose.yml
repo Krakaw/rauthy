@@ -5,18 +5,28 @@ services:
     environment:
       - LISTEN=0.0.0.0:3031
       - BASIC_AUTH_MESSAGE="Rauthy 🦖🛡️ says no!"
-      - AUTH_FILE=/root/config/auth.json
-      # Inside a container nothing arrives from loopback, so name whatever fronts rauthy here or
-      # every client shares the address of docker's nat. These are docker's default bridge
-      # ranges; narrow them to your proxy if you know it.
-      - TRUSTED_PROXIES=172.16.0.0/12,192.168.0.0/16
-      # Allow list entries expire this long after they are granted. Unset, they never do.
+      - AUTH_FILE=/var/lib/rauthy/auth.json
+      # IP auth is off here, and has to be. Nothing reaches this container except through
+      # docker's nat, so every client arrives as the gateway's address - the first successful
+      # password or token auth would allow list that one address, and from then on anybody at
+      # all is authorized with no credentials. Put a reverse proxy in front, name it in
+      # TRUSTED_PROXIES so rauthy reads its X-Forwarded-For, and only then set this to false.
+      - IGNORE_IP=true
+      #- TRUSTED_PROXIES=<the address your reverse proxy connects from>
+      # How long an allow list entry lasts, once IP auth is on at all.
       - IP_TTL=30d
     ports:
       - 3031:3031
     restart: unless-stopped
     volumes:
-    - config:/root/config
+    # The image runs as a non-root `rauthy` user whose home this is. A volume that starts out
+    # empty picks up that ownership; one carried over from an older image has root-owned files
+    # under /root/config, which rauthy can no longer write. To move an existing one:
+    #   docker compose down
+    #   docker run --rm -v rauthy_config:/v debian:bookworm-slim \
+    #     sh -c 'mv /v/auth.json /v/../auth.json 2>/dev/null; chown -R 999:999 /v'
+    # then check the uid with `docker compose run --rm --entrypoint id api`.
+    - config:/var/lib/rauthy
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:3031/status"]
       interval: 30s
