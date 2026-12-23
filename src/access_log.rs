@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const QUEUE_SIZE: usize = 10_000;
 const BATCH_SIZE: usize = 1_000;
 const MAX_FIELD_CHARS: usize = 500;
+const MAX_PATH_CHARS: usize = 1_000;
 const PAGE_SIZE: i64 = 100;
 const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 /// Strangers' requests are logged too, so age alone would let a flood of them fill the disk.
@@ -115,7 +116,11 @@ fn now() -> i64 {
 }
 
 fn clip(s: &str) -> String {
-    s.chars().take(MAX_FIELD_CHARS).collect()
+    clip_to(s, MAX_FIELD_CHARS)
+}
+
+fn clip_to(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
 }
 
 fn insert(db: &mut Connection, entries: &[(i64, Entry)]) -> rusqlite::Result<()> {
@@ -133,7 +138,7 @@ fn insert(db: &mut Connection, entries: &[(i64, Entry)]) -> rusqlite::Result<()>
                 e.outcome.as_str(),
                 e.auth_type,
                 clip(&e.host),
-                clip(&format!("/{}", e.path)),
+                clip_to(&format!("/{}", e.path), MAX_PATH_CHARS),
                 clip(&e.user_agent),
             ])?;
         }

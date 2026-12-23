@@ -14,6 +14,7 @@ use crate::server::AuthenticationType::{
 use crate::server::throttle::Throttle;
 use base64::{Engine, engine::general_purpose::URL_SAFE};
 use bytes::Bytes;
+use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -106,6 +107,8 @@ struct Offered {
     header_token: Option<String>,
     query_token: Option<String>,
     path: String,
+    /// As sent, for the log. Empty when there is none.
+    query: String,
 }
 
 impl Offered {
@@ -153,17 +156,33 @@ impl Offered {
         Some(user.to_string())
     }
 
-    /// The path, minus any segment that is a working token. One can be there even when an earlier
-    /// rule, such as the allow list, is what let the request in.
+    /// The path and query, minus any token. One can be there even when an earlier rule, such as
+    /// the allow list, is what let the request in.
     fn loggable_path(&self, options: &AuthOptions) -> String {
-        let segments = self.path.split('/').map(|segment| {
-            if options.tokens.contains_key(segment) {
-                "[token]"
+        // Anywhere in the value, not just all of it: a login redirect carries a whole url.
+        let masked = |value: &str| {
+            let decoded = fully_decoded(value);
+            let mut tokens = options.tokens.keys().filter(|token| !token.is_empty());
+            if tokens.any(|token| value.contains(token) || decoded.contains(token)) {
+                "[token]".to_string()
             } else {
-                segment
+                value.to_string()
             }
-        });
-        segments.collect::<Vec<_>>().join("/")
+        };
+        let path = self.path.split('/').map(masked).collect::<Vec<_>>();
+        if self.query.is_empty() {
+            return path.join("/");
+        }
+        let query = self
+            .query
+            .split('&')
+            .map(|pair| match pair.split_once('=') {
+                // Right or wrong: a mistyped token is most of a real one.
+                Some((name, _)) if fully_decoded(name) == "token" => "token=[token]".to_string(),
+                Some((name, value)) => format!("{name}={}", masked(value)),
+                None => masked(pair),
+            });
+        format!("{}?{}", path.join("/"), query.collect::<Vec<_>>().join("&"))
     }
 }
 
@@ -204,6 +223,20 @@ const MAX_ADMIN_BODY: u64 = 64 * 1024;
 pub fn secret_eq(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// `raw` with its percent encoding undone, including encoding inside encoding, which is what a url
+/// passed along inside another url ends up with.
+fn fully_decoded(raw: &str) -> String {
+    let mut text = raw.to_string();
+    for _ in 0..4 {
+        let decoded = percent_decode_str(&text).decode_utf8_lossy().into_owned();
+        if decoded == text {
+            break;
+        }
+        text = decoded;
+    }
+    text
 }
 
 /// All that may be said in a log about something a caller offered as a credential.
@@ -398,11 +431,13 @@ pub fn routes(
         .and(warp::header::optional::<String>("x-bypass-token"))
         .and(warp::query().map(|query: AuthQuery| query.token))
         .and(warp::path::tail().map(|tail: Tail| tail.as_str().to_string()))
-        .map(|basic, header_token, query_token, path| Offered {
+        .and(warp::query::raw().or(warp::any().map(String::new)).unify())
+        .map(|basic, header_token, query_token, path, query| Offered {
             basic,
             header_token,
             query_token,
             path,
+            query,
         });
     let auth_route = warp::any()
         .and(config.clone())
@@ -813,6 +848,59 @@ mod tests {
     fn routes(config: Config) -> impl Filter<Extract = impl Reply, Error = Rejection> + Clone {
         let (token, proxies) = (config.admin_token.clone(), config.trusted_proxies.clone());
         super::routes(Arc::new(Mutex::new(config)), token, proxies, None)
+    }
+
+    #[tokio::test]
+    async fn the_log_has_the_full_address_without_the_token() {
+        let config = Arc::new(Mutex::new(test_config()));
+        let log = AccessLog::open(None, 30).unwrap();
+        let filter = super::routes(config, None, TrustedProxies::loopback(), Some(log.clone()));
+        for path in [
+            "/a/s3cret?q=1&next=/b",
+            "/a?q=1&token=s3cret",
+            "/a?token=wrong&x=s3cret",
+            "/a?%74oken=wrong",
+            "/a/s3%63ret",
+            "/a?next=%2Fb%3Ftoken%3Ds3cret&q=1",
+            "/a?next=%252Fb%253Ftoken%253Ds3%2563ret",
+            "/a?next=%2Fb%3Fc%3D1",
+            "/a",
+        ] {
+            warp::test::request()
+                .path(path)
+                .header("host", "app.test")
+                .reply(&filter)
+                .await;
+        }
+        let mut logged = Vec::new();
+        for _ in 0..200 {
+            let rows = serde_json::to_value(log.page(i64::MAX, "", "").unwrap()).unwrap();
+            logged = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .map(|row| format!("{}{}", row["host"], row["path"]).replace('"', ""))
+                .collect();
+            if logged.len() == 9 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            logged,
+            [
+                "app.test/a/[token]?q=1&next=/b",
+                "app.test/a?q=1&token=[token]",
+                "app.test/a?token=[token]&x=[token]",
+                "app.test/a?token=[token]",
+                "app.test/a/[token]",
+                "app.test/a?next=[token]&q=1",
+                "app.test/a?next=[token]",
+                "app.test/a?next=%2Fb%3Fc%3D1",
+                "app.test/a",
+            ]
+        );
     }
 
     #[tokio::test]

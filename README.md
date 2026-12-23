@@ -67,7 +67,8 @@ Open http://127.0.0.1:3032 and sign in as `admin`.
 
 - Keep that port on loopback, or behind TLS. The password is sent with every request.
 - Requests are logged only while the UI is on, and kept for `LOG_RETENTION_DAYS` (default 30), up to
-  the latest 2 million. Query strings are not stored, and working tokens in paths are masked.
+  the latest 2 million. The log has each full address, up to 1,000 characters. Rauthy's own tokens
+  are masked, but anything else a site puts in its URLs, such as a password reset code, is not.
 - A wrong token in a path counts as "Asked to log in", because it looks like any other path.
   Requests from an address several users share are listed under all their names together.
 - Login commands can be viewed and removed, not added, so the admin password does not give shell
@@ -88,6 +89,7 @@ location = /auth {
     proxy_pass                          http://127.0.0.1:3031$request_uri;
     proxy_pass_request_body             off;
     proxy_set_header                    Content-Length "";
+    proxy_set_header Host               $host;
     proxy_set_header X-Real-IP          $remote_addr;
     proxy_set_header X-Forwarded-For    $proxy_add_x_forwarded_for;
     proxy_pass_request_headers          on;

@@ -16,6 +16,7 @@ dependencies = [
  "hyper-util",
  "ipnet",
  "log",
+ "percent-encoding",
  "rusqlite",
  "serde",
  "serde_json",
