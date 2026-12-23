@@ -1,0 +1,34 @@
+# rauthy on live.locotec, at ~/workspace/rauthy/docker-compose.yml beside .env
+# (from deploy/.env.example). Deploy by setting VERSION in .env and re-running
+# `docker compose up -d`.
+services:
+  rauthy:
+    image: ghcr.io/krakaw/rauthy:${VERSION:-latest}
+    pull_policy: always
+    container_name: rauthy
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      LISTEN: 0.0.0.0:3031
+      ADMIN_LISTEN: 0.0.0.0:3032
+      # Only the gateway, which is host nginx. Any wider and another container
+      # could name its own address in X-Forwarded-For.
+      TRUSTED_PROXIES: 172.31.76.1/32
+    ports:
+      # Loopback only, see TRUSTED_PROXIES. Reach the admin UI with
+      # `ssh -L 3032:127.0.0.1:3032 live.locotec`.
+      - "127.0.0.1:3031:3031"
+      - "127.0.0.1:3032:3032"
+    volumes:
+      - data:/var/lib/rauthy
+
+volumes:
+  data:
+
+networks:
+  # Pinned because TRUSTED_PROXIES names its gateway.
+  default:
+    ipam:
+      config:
+        - subnet: 172.31.76.0/24
+          gateway: 172.31.76.1
