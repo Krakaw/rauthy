@@ -4,10 +4,10 @@ use serde::{Deserialize, Serialize};
 use std::fmt::Formatter;
 use std::net::IpAddr;
 
-/// Every edit the CLI can make to an [`AuthOptions`].
+/// Every edit the CLI and the admin UI can make to an [`AuthOptions`].
 ///
 /// This is the single definition of those edits: the CLI turns its arguments into one of these
-/// and then either POSTs it to a running server or applies it to the file itself. Both paths call
+/// and then either POSTs it to a running server or applies it to the database itself. Both paths call
 /// [`Mutation::apply`], so the two can never drift apart.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -21,6 +21,10 @@ pub enum Mutation {
         username: Username,
         token: String,
     },
+    /// Removes the user along with every address only they had signed in from.
+    RemoveUser {
+        username: Username,
+    },
     RemoveToken {
         token: String,
     },
@@ -28,6 +32,10 @@ pub enum Mutation {
     AddCommand {
         username: Username,
         command: UserCommand,
+    },
+    RemoveCommand {
+        username: Username,
+        index: usize,
     },
     /// Clears one user's commands, or every user's when `username` is `None`.
     ClearCommands {
@@ -52,6 +60,8 @@ impl Mutation {
                 options.set_password(&username, &password)
             }
             Mutation::AddToken { username, token } => options.add_token(token, username),
+            Mutation::RemoveUser { username } => options.remove_user(&username),
+            Mutation::RemoveCommand { username, index } => options.remove_command(&username, index),
             Mutation::RemoveToken { token } => options.remove_token(&token),
             Mutation::ClearTokens => options.clear_tokens(),
             Mutation::AddCommand { username, command } => options.add_command(&username, command),
@@ -75,6 +85,10 @@ impl std::fmt::Display for Mutation {
             // a bypass token is used verbatim, so printing it puts a working credential in the
             // log. The operator just typed it; they know which one it was.
             Mutation::AddToken { username, .. } => write!(f, "add a bypass token for {}", username),
+            Mutation::RemoveUser { username } => write!(f, "remove user {}", username),
+            Mutation::RemoveCommand { username, .. } => {
+                write!(f, "remove a command for {}", username)
+            }
             Mutation::RemoveToken { .. } => write!(f, "remove a bypass token"),
             Mutation::ClearTokens => write!(f, "clear all bypass tokens"),
             Mutation::AddCommand { username, command } => {

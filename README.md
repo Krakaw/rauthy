@@ -38,9 +38,42 @@ rauthy cmd -u username -c 'echo "my command"'
 ```
 
 The subcommands can be run at any time, including while the server is running. When a server is
-listening on `LISTEN` the change is sent to it, so it applies immediately and the server writes
-the auth file; the CLI only writes the file itself when nothing is listening. The server is
-therefore always the sole writer of the file, and never out of step with it.
+listening on `LISTEN` the change is sent to it, so it applies immediately and the server stores
+it; the CLI only writes the database itself when nothing is listening. The server is therefore
+always the sole writer of that state, and never out of step with it.
+
+### Storage
+
+Everything is in one SQLite file, `DB_FILE`: users, tokens, the allow list, commands and the access
+log. It is readable by its owner only, because it holds working credentials.
+
+**Upgrading from `auth.json`:** leave `AUTH_FILE` set. The first start creates the database
+(`rauthy.db` beside `AUTH_FILE`, unless `DB_FILE` says otherwise) and imports the json file once.
+After that the json file is neither read nor written. It is left in place so you can go back, but it
+still holds working credentials, so delete it once you are happy.
+
+Back it up with `sqlite3 rauthy.db ".backup copy.db"`. Copying the file while rauthy runs can miss
+recent changes, which sit in `rauthy.db-wal` for a while.
+
+### Admin UI
+
+Manage users, tokens and allowed IPs, and see access stats and a searchable log. Off by default:
+
+```bash
+ADMIN_LISTEN=127.0.0.1:3032 ADMIN_PASSWORD='a long password' ./rauthy
+```
+
+Open http://127.0.0.1:3032 and sign in as `admin`.
+
+- Keep that port on loopback, or behind TLS. The password is sent with every request.
+- Requests are logged only while the UI is on, and kept for `LOG_RETENTION_DAYS` (default 30), up to
+  the latest 2 million. Query strings are not stored, and working tokens in paths are masked.
+- A wrong token in a path counts as "Asked to log in", because it looks like any other path.
+  Requests from an address several users share are listed under all their names together.
+- Login commands can be viewed and removed, not added, so the admin password does not give shell
+  access. Add them with `rauthy cmd`.
+
+### nginx
 
 Configure nginx
 
@@ -81,8 +114,12 @@ credentials at all. Set `IP_TTL` (`30d`, `12h`, `90m`, `45s`, or seconds) so tho
 — a dynamic address changes hands, and whoever gets it next inherits the access. The clock starts
 when the entry is granted and using it doesn't extend it, so a user re-authenticates once per
 `IP_TTL`. Leave `IP_TTL` unset and entries never expire, which is what Rauthy has always done;
-entries carried over from an older `auth.json` have no recorded age and never expire either, so
+entries imported from an older `auth.json` have no recorded age and never expire either, so
 `rauthy ip -C` is how you start fresh.
+
+`GET /status` answers `200` only to a direct health check. A request forwarded by a proxy, which is
+one carrying `X-Forwarded-For` or `X-Real-IP`, gets an ordinary auth check, so a protected site can
+have a `/status` page of its own.
 
 Domain matching was removed in favour of nothing: it authorized a request whose `Host` header
 matched a regex, and `Host` is written by the client, so `Host: example.com` was enough to get
@@ -112,13 +149,13 @@ runs on another machine, publish the port properly and narrow `TRUSTED_PROXIES` 
 
 ### systemd
 
-`scripts/rauthy.service` is an example unit for running rauthy as a service. It keeps the auth file
-in `/var/lib/rauthy/auth.json`, and `systemctl reload rauthy` makes a running server pick up
-changes made with the CLI. See the comments at the top of the file for install steps.
+`scripts/rauthy.service` is an example unit for running rauthy as a service. It keeps the
+database in `/var/lib/rauthy/rauthy.db`, and `systemctl reload rauthy` makes a running server pick
+up edits made to it by hand. See the comments at the top of the file for install steps.
 
-`scripts/rauthyctl` is a companion wrapper for editing the auth file once rauthy runs as a service:
-it invokes the CLI as the service user so the file keeps its ownership, then reloads the running
-server.
+`scripts/rauthyctl` is a companion wrapper for the CLI once rauthy runs as a service:
+it invokes the CLI as the service user so the database keeps its ownership. The CLI sends the change
+to the running server, so no reload is needed.
 
 ```bash
 ./rauthyctl user   -u alice -p hunter2

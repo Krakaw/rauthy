@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rauthy admin</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="admin.css">
+<script src="admin.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>Rauthy</h1>
+  <nav aria-label="Sections">
+    <a href="#overview">Overview</a>
+    <a href="#log">Access log</a>
+    <a href="#users">Users</a>
+    <a href="#ips">IPs</a>
+  </nav>
+</header>
+<p id="notice" role="status" hidden></p>
+<main></main>
+<dialog id="confirm" aria-labelledby="confirm-title">
+  <form method="dialog">
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-text"></p>
+    <div class="actions">
+      <button value="cancel" autofocus>Cancel</button>
+      <button value="ok" class="danger" id="confirm-ok"></button>
+    </div>
+  </form>
+</dialog>
+<div id="tooltip" hidden></div>
+<noscript>The admin UI needs JavaScript.</noscript>
+</body>
+</html>

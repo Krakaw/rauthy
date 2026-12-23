@@ -7,19 +7,30 @@ use crate::config::auth_options::AuthOptions;
 use crate::config::mutation::Mutation;
 use crate::config::trusted_proxies::TrustedProxies;
 use crate::error::RauthyError;
+use crate::store;
 use hyper::header::HeaderValue;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+
+const MIN_ADMIN_PASSWORD_LEN: usize = 12;
+
+#[derive(Clone, Debug)]
+pub struct AdminConfig {
+    pub listen: SocketAddr,
+    pub password: String,
+    pub log_retention_days: u32,
+}
 
 #[derive(Clone, Debug)]
 pub struct Config {
     pub listen: SocketAddr,
     pub message: String,
-    pub auth_file: Option<String>,
+    /// Where everything is kept. `None` keeps nothing past the life of the process.
+    pub db_file: Option<PathBuf>,
+    /// The json file rauthy used before the database, imported when the database is created.
+    pub legacy_auth_file: Option<PathBuf>,
     pub auth_options: AuthOptions,
     /// Shared secret required by the admin endpoints. Without one they answer only clients on
     /// the loopback interface.
@@ -30,14 +41,16 @@ pub struct Config {
     pub trusted_proxies: TrustedProxies,
     /// How long an allow list entry lasts. `None` - the default - is for ever.
     pub ip_ttl: Option<Duration>,
+    /// The admin UI and access log, off unless ADMIN_LISTEN is set.
+    pub admin: Option<AdminConfig>,
 }
 
 impl Config {
-    /// Settings only, without reading the auth file.
+    /// Settings only, without opening the database.
     ///
     /// Separate from [`Config::load`] because the cli needs LISTEN and ADMIN_TOKEN to reach a
-    /// running server, and nothing from disk: when the server is up it owns the file, and a cli
-    /// that refused to run because that file was unreadable would be refusing to use the one
+    /// running server, and nothing from disk: when the server is up it owns the database, and a cli
+    /// that refused to run because that was unreadable would be refusing to use the one
     /// process still holding good state.
     pub async fn from_env() -> Result<Self, RauthyError> {
         dotenvy::dotenv().ok();
@@ -55,7 +68,17 @@ impl Config {
                 message
             )));
         }
-        let auth_file = dotenvy::var("AUTH_FILE").ok();
+        let path = |name| {
+            let value = dotenvy::var(name).ok().filter(|v| !v.trim().is_empty());
+            value.map(PathBuf::from)
+        };
+        let legacy_auth_file = path("AUTH_FILE");
+        // Beside the json file when only that is configured, so an upgrade keeps persisting
+        // without anyone having to change its settings first.
+        let db_file = path("DB_FILE").or_else(|| {
+            let legacy = legacy_auth_file.as_ref()?;
+            Some(legacy.with_file_name("rauthy.db"))
+        });
         // An empty value is treated as unset, so that ADMIN_TOKEN= cannot become an empty secret
         // that any client can present.
         let admin_token = dotenvy::var("ADMIN_TOKEN").ok().filter(|t| !t.is_empty());
@@ -106,111 +129,117 @@ impl Config {
         Ok(Config {
             listen,
             message,
-            auth_file,
+            db_file,
+            legacy_auth_file,
             auth_options: AuthOptions::default(),
             admin_token,
             include_user_header,
             ignore_ip,
             trusted_proxies,
             ip_ttl,
+            admin: admin_from_env()?,
         })
     }
 
-    /// Reads the auth file into memory.
+    /// Reads the database into memory, creating it and importing a json auth file if need be.
     ///
-    /// A missing file is the normal first run. Anything else - unreadable, malformed - is fatal
-    /// rather than an empty start: the reader is the only writer, so carrying on blank would
-    /// overwrite every credential on the first change.
+    /// Any failure is fatal rather than an empty start: the reader is the only writer, so carrying
+    /// on blank would overwrite every credential on the first change.
     pub async fn load(&mut self) -> Result<(), RauthyError> {
-        let Some(path) = self.auth_file.clone() else {
+        let Some(path) = self.db_file.clone() else {
+            log::warn!("Neither DB_FILE nor AUTH_FILE is set, so nothing outlives this process");
             return Ok(());
         };
-        if let Some(auth_options) = read_auth_file(&path).await? {
-            self.auth_options = auth_options;
-        }
+        let legacy = self.legacy_auth_file.clone();
+        self.auth_options =
+            blocking(move || store::load(&path, || import(&path, legacy.as_deref()))).await?;
         Ok(())
     }
 
-    /// Re-reads the auth file, for edits made to it by hand.
+    /// Re-reads the database, for edits made to it by hand.
     ///
-    /// Leaves the current options untouched unless the file is read and parsed successfully.
-    /// The server is the only writer, so adopting a default here would not be a stale view for
-    /// one request - the next change would write the empty state over the real file.
+    /// Leaves the current options untouched unless that succeeds, and refuses when the database is
+    /// gone: loading would create an empty one and forget every credential.
     pub async fn reload(&mut self) -> Result<(), RauthyError> {
-        let Some(path) = self.auth_file.clone() else {
-            return Err(RauthyError::Config(
-                "No AUTH_FILE configured, nothing to reload".to_string(),
-            ));
-        };
-        let Some(auth_options) = read_auth_file(&path).await? else {
-            return Err(RauthyError::Config(format!("{} does not exist", path)));
-        };
-        self.auth_options = auth_options;
-        Ok(())
+        match &self.db_file {
+            None => Err(RauthyError::Config(
+                "No DB_FILE configured, nothing to reload".to_string(),
+            )),
+            Some(path) if !path.exists() => Err(RauthyError::Config(format!(
+                "{} does not exist",
+                path.display()
+            ))),
+            Some(_) => self.load().await,
+        }
     }
 
-    /// Applies `mutations` and persists the result. The single place an edit reaches the auth
-    /// file, whether it arrived over HTTP or from the cli editing the file directly.
+    /// Applies `mutations` and persists the result. The single place an edit is made, whether it
+    /// arrived over HTTP or from the cli with no server running.
     ///
-    /// Takes a batch so that a request describing several edits reaches disk in one write
-    /// rather than one per edit.
+    /// All or nothing: an edit that could not be stored is undone, so nothing is live now that
+    /// would be gone after a restart.
     pub async fn apply(
         &mut self,
         mutations: impl IntoIterator<Item = Mutation>,
     ) -> Result<(), RauthyError> {
+        let previous = self.auth_options.clone();
         for mutation in mutations {
             mutation.apply(&mut self.auth_options);
         }
-        self.write().await
+        let written = self.write().await;
+        if written.is_err() {
+            self.auth_options = previous;
+        }
+        written
     }
 
     pub async fn write(&self) -> Result<(), RauthyError> {
-        let Some(auth_file) = self.auth_file.as_deref() else {
-            log::trace!("No config file configured");
+        let Some(path) = self.db_file.clone() else {
+            log::trace!("No database configured");
             return Ok(());
         };
-        let json = serde_json::to_string(&self.auth_options)?;
-
-        // Write alongside the target and rename over it, rather than truncating it in place: a
-        // write interrupted half way through would otherwise leave the only record of every
-        // credential in the file truncated and unparseable.
-        let temp = format!("{}.tmp", auth_file);
-        write_private(&temp, &json)
-            .await
-            .map_err(|e| RauthyError::Config(format!("Error writing to {}: {}", temp, e)))?;
-        tokio::fs::rename(&temp, auth_file)
-            .await
-            .map_err(|e| RauthyError::Config(format!("Error writing to {}: {}", auth_file, e)))?;
-        log::debug!("Successfully wrote {}", auth_file);
-        Ok(())
+        let options = self.auth_options.clone();
+        blocking(move || store::save(&path, &options)).await
     }
 }
 
-/// Writes a file only its owner can read.
-///
-/// The auth file holds every bypass token verbatim and every password in a form that decodes
-/// back to the password, so it is as good as the credentials themselves. The default mode would
-/// be whatever the umask allows, which is usually world readable - and this is the copy that
-/// lives on disk between restarts.
-///
-/// Not `fs::write`, because the mode has to be set as the file is *created*: setting it after
-/// the contents are written leaves a moment where the whole file is readable.
-async fn write_private(path: &str, contents: &str) -> std::io::Result<()> {
-    let mut options = tokio::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    options.mode(0o600);
+/// Runs database work off the async runtime's threads.
+pub async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, RauthyError> + Send + 'static,
+) -> Result<T, RauthyError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| RauthyError::Database(e.to_string()))?
+}
 
-    let mut file = options.open(path).await?;
-    // A temp file left behind by an older rauthy, or by a crash, already exists - and `mode`
-    // above applies only to a file this call creates.
-    #[cfg(unix)]
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))
-        .await?;
-
-    file.write_all(contents.as_bytes()).await?;
-    // The rename that follows is atomic, but only with respect to contents already on the disk.
-    file.sync_all().await
+fn admin_from_env() -> Result<Option<AdminConfig>, RauthyError> {
+    let set = |name| dotenvy::var(name).ok().filter(|v| !v.trim().is_empty());
+    let Some(raw) = set("ADMIN_LISTEN") else {
+        return Ok(None);
+    };
+    let listen = raw
+        .parse()
+        .map_err(|e| RauthyError::Config(format!("Invalid ADMIN_LISTEN address {raw:?}: {e}")))?;
+    let password = set("ADMIN_PASSWORD").unwrap_or_default();
+    if password.len() < MIN_ADMIN_PASSWORD_LEN {
+        return Err(RauthyError::Config(format!(
+            "ADMIN_LISTEN is set, so ADMIN_PASSWORD must be at least {MIN_ADMIN_PASSWORD_LEN} \
+             characters"
+        )));
+    }
+    let log_retention_days = match set("LOG_RETENTION_DAYS") {
+        None => 30,
+        Some(raw) => raw.trim().parse().ok().filter(|d| *d > 0).ok_or_else(|| {
+            RauthyError::Config(format!(
+                "LOG_RETENTION_DAYS must be a whole number of days, 1 or more, not {raw:?}"
+            ))
+        })?,
+    };
+    Ok(Some(AdminConfig {
+        listen,
+        password,
+        log_retention_days,
+    }))
 }
 
 /// A duration written the way a person writes one: `30d`, `12h`, `90m`, `45s`, or a bare number
@@ -245,42 +274,51 @@ fn flag(name: &str) -> Result<bool, RauthyError> {
 
 /// Says so when the file still carries domain bypasses, which rauthy no longer honours.
 ///
-/// Unknown fields are ignored by serde and dropped by the next write, so without this the
-/// removal is silent - and it is a removal of an authorization rule. Nobody is let in who was
+/// Unknown fields are ignored by serde and never imported, so without this the removal is silent - and it is a removal of an authorization rule. Nobody is let in who was
 /// not before, but somebody who was getting through on a matching Host header now has to present
 /// a credential, and the operator should hear that from rauthy rather than from a user.
-fn warn_about_domains(path: &str, contents: &str) {
+fn warn_about_domains(path: &Path, contents: &str) {
     let count = serde_json::from_str::<serde_json::Value>(contents)
         .ok()
         .and_then(|json| json.get("domains")?.as_array().map(Vec::len))
         .unwrap_or(0);
     if count > 0 {
         log::warn!(
-            "{} still lists {} domain bypass regex(es). Domain matching has been removed - it \
+            "{} lists {} domain bypass regex(es), which were not imported. Domain matching has been removed - it \
              tested the Host header, which the client writes, so anyone could claim any domain. \
-             Those hosts now need a real credential. The entries are ignored and the next write \
-             drops them.",
-            path,
+             Those hosts now need a real credential.",
+            path.display(),
             count
         );
     }
 }
 
-/// Reads and parses the auth file. `Ok(None)` means it does not exist yet.
-async fn read_auth_file(path: &str) -> Result<Option<AuthOptions>, RauthyError> {
-    match tokio::fs::read_to_string(path).await {
-        Ok(contents) => {
-            warn_about_domains(path, &contents);
-            Ok(Some(AuthOptions::from_json(&contents).map_err(|e| {
-                RauthyError::Config(format!("{} is not valid json: {}", path, e))
-            })?))
+/// The contents of a json auth file, for a database that is just being created.
+fn import(db_file: &Path, legacy: Option<&Path>) -> Result<Option<AuthOptions>, RauthyError> {
+    let Some(path) = legacy else {
+        return Ok(None);
+    };
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(RauthyError::Config(format!(
+                "Error reading {}: {}",
+                path.display(),
+                e
+            )));
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(RauthyError::Config(format!(
-            "Error reading {}: {}",
-            path, e
-        ))),
-    }
+    };
+    let options = AuthOptions::from_json(&contents)
+        .map_err(|e| RauthyError::Config(format!("{} is not valid json: {}", path.display(), e)))?;
+    warn_about_domains(path, &contents);
+    log::warn!(
+        "Imported {} into {}. The json file is no longer read or written. It still holds working \
+         credentials, so delete it once you are happy with the upgrade.",
+        path.display(),
+        db_file.display()
+    );
+    Ok(Some(options))
 }
 
 #[cfg(test)]

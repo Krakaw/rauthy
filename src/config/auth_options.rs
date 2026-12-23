@@ -35,7 +35,7 @@ impl Username {
     /// Asked with the very conversion the response performs, so the two cannot disagree about
     /// what is acceptable. Every place a username is created checks this, because the cost of
     /// letting one through is not borne by the request that created it: the name is written to
-    /// the auth file, and from then on *every* request by that user fails.
+    /// the database, and from then on *every* request by that user fails.
     pub fn is_sendable(raw: &str) -> bool {
         HeaderValue::from_str(raw).is_ok()
     }
@@ -78,9 +78,27 @@ impl AuthOptions {
     /// the old password working.
     pub fn set_password(&mut self, username: &Username, password: &str) {
         self.passwords.retain(|_, u| u != username);
-        // Padded URL-safe base64 — existing auth.json files key passwords on this exact encoding.
+        // Padded URL-safe base64 — stored credentials are keyed on this exact encoding.
         let encoded = URL_SAFE.encode(format!("{}:{}", username, password));
         self.passwords.insert(encoded, username.clone());
+    }
+
+    /// Also drops the user's addresses: a listed address needs no credentials, so leaving them
+    /// would leave the user signed in. An address shared with someone else stays for them.
+    pub fn remove_user(&mut self, username: &Username) {
+        self.passwords.retain(|_, u| u != username);
+        self.tokens.retain(|_, u| u != username);
+        self.commands.remove(username);
+        let granted = &mut self.ip_granted;
+        self.ips.retain(|ip, users| {
+            let before = users.len();
+            users.retain(|u| u != username);
+            let keep = before == users.len() || !users.is_empty();
+            if !keep {
+                granted.remove(ip);
+            }
+            keep
+        });
     }
 
     pub fn check_token(&self, token: &str) -> Option<Username> {
@@ -110,6 +128,14 @@ impl AuthOptions {
     pub fn remove_command_by_name(&mut self, username: &Username, command_name: String) {
         let commands = self.commands.entry(username.clone()).or_insert(vec![]);
         commands.retain(|c| c.name.as_deref() != Some(command_name.as_str()));
+    }
+
+    pub fn remove_command(&mut self, username: &Username, index: usize) {
+        if let Some(commands) = self.commands.get_mut(username)
+            && index < commands.len()
+        {
+            commands.remove(index);
+        }
     }
 
     pub fn remove_all_commands(&mut self, username: Option<Username>) {
@@ -207,10 +233,34 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_user_revokes_every_way_in() {
+        let (bob, eve): (Username, Username) = ("bob".into(), "eve".into());
+        let [bobs, shared, manual]: [IpAddr; 3] =
+            ["10.0.0.1", "10.0.0.2", "10.0.0.3"].map(|ip| ip.parse().unwrap());
+        let mut opts = AuthOptions::default();
+        opts.set_password(&bob, "pass");
+        opts.add_token("t-bob".to_string(), bob.clone());
+        opts.add_token("t-eve".to_string(), eve.clone());
+        opts.add_command(&bob, cmd(None));
+        opts.add_ip_and_user(bobs, Some(&bob));
+        opts.add_ip_and_user(shared, Some(&bob));
+        opts.add_ip_and_user(shared, Some(&eve));
+        opts.add_ip_and_user(manual, None);
+
+        opts.remove_user(&bob);
+
+        assert!(opts.passwords.is_empty() && opts.commands.is_empty());
+        assert_eq!(opts.tokens.keys().collect::<Vec<_>>(), ["t-eve"]);
+        assert!(!opts.ips.contains_key(&bobs) && !opts.ip_granted.contains_key(&bobs));
+        assert_eq!(opts.ips[&shared], [eve]);
+        assert!(opts.ips.contains_key(&manual));
+    }
+
+    #[test]
     fn password_encoding_is_stable_across_base64_versions() {
         let mut opts = AuthOptions::default();
         opts.set_password(&"bob".into(), "pass");
-        // padded URL-safe base64 of "bob:pass" — existing auth.json files depend on this exact key
+        // padded URL-safe base64 of "bob:pass" — stored credentials depend on this exact key
         assert!(opts.passwords.contains_key("Ym9iOnBhc3M="));
     }
 

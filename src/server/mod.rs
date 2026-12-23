@@ -1,15 +1,18 @@
-mod throttle;
+pub mod throttle;
 
+use crate::access_log::{AccessLog, Entry, Outcome};
 use crate::config::Config;
-use crate::config::auth_options::{Username, now_seconds};
+use crate::config::auth_options::{AuthOptions, Username, now_seconds};
 use crate::config::command::UserCommand;
 use crate::config::mutation::Mutation;
+use crate::config::trusted_proxies::TrustedProxies;
 use crate::error::RauthyError;
 use crate::protocol::{ADMIN_HEADER, ADMIN_OK, MUTATE_PATH};
 use crate::server::AuthenticationType::{
     BasicAuth, BypassTokenHeader, BypassTokenPath, BypassTokenQuery, ClientIp, Unauthenticated,
 };
 use crate::server::throttle::Throttle;
+use base64::{Engine, engine::general_purpose::URL_SAFE};
 use bytes::Bytes;
 use serde::Deserialize;
 use std::net::{IpAddr, SocketAddr};
@@ -86,6 +89,7 @@ struct Origin {
     /// somebody, which is what makes it a usable fallback for counting failures.
     peer: Option<SocketAddr>,
     host: Option<String>,
+    user_agent: Option<String>,
 }
 
 impl Origin {
@@ -131,12 +135,35 @@ impl Offered {
     /// The scheme is case insensitive per rfc 7617, and clients do send `basic`. This used to be
     /// `replace("Basic ", "")`, which both missed those and rewrote the credential itself if the
     /// text happened to appear inside it.
-    fn basic_credential(&self) -> Option<&str> {
+    ///
+    /// Clients encode with the standard base64 alphabet and rauthy stores the url-safe one, so a
+    /// credential containing `+` or `/` is translated. Without that it never matches.
+    fn basic_credential(&self) -> Option<String> {
         let header = self.basic.as_ref()?.trim();
         let (scheme, credential) = header.split_once(' ')?;
         scheme
             .eq_ignore_ascii_case("basic")
-            .then(|| credential.trim())
+            .then(|| credential.trim().replace('+', "-").replace('/', "_"))
+    }
+
+    /// Who a basic auth header claims to be, right or wrong. Never the password.
+    fn claimed_username(&self) -> Option<String> {
+        let decoded = URL_SAFE.decode(self.basic_credential()?).ok()?;
+        let (user, _) = std::str::from_utf8(&decoded).ok()?.split_once(':')?;
+        Some(user.to_string())
+    }
+
+    /// The path, minus any segment that is a working token. One can be there even when an earlier
+    /// rule, such as the allow list, is what let the request in.
+    fn loggable_path(&self, options: &AuthOptions) -> String {
+        let segments = self.path.split('/').map(|segment| {
+            if options.tokens.contains_key(segment) {
+                "[token]"
+            } else {
+                segment
+            }
+        });
+        segments.collect::<Vec<_>>().join("/")
     }
 }
 
@@ -165,13 +192,16 @@ impl AuthenticationType {
     }
 }
 
+/// What a proxy adds to a request it forwards. The readme's nginx config sends both.
+const FORWARDED: [&str; 2] = ["x-forwarded-for", "x-real-ip"];
+
 /// How large an admin request body may be. One username, password, token and command; the
 /// generous end of that is still a few hundred bytes. Without a bound `body::bytes` buffers
 /// whatever arrives, and these endpoints answer any loopback client when ADMIN_TOKEN is unset.
 const MAX_ADMIN_BODY: u64 = 64 * 1024;
 
 /// Comparison that does not return early, so a wrong token cannot be discovered a byte at a time.
-fn secret_eq(a: &str, b: &str) -> bool {
+pub fn secret_eq(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
@@ -191,7 +221,7 @@ fn presence(secret: &Option<String>) -> &'static str {
 
 /// A header value carrying `raw`, or `None` when no header could.
 ///
-/// The values that reach here are not rauthy's to choose - a username comes from the auth file,
+/// The values that reach here are not rauthy's to choose - a username comes from the database,
 /// which may have been edited by hand or written by an older rauthy that did not check it. Losing
 /// an informational header is a far smaller thing than panicking the handler: nginx is waiting on
 /// the *status* of this response to decide whether to serve the request, and a panicked handler
@@ -240,6 +270,13 @@ fn admin_guard(
 
 pub async fn start(config: Config) -> Result<(), RauthyError> {
     let listen = config.listen;
+    let admin = match config.admin.clone() {
+        Some(admin) => {
+            let log = AccessLog::open(config.db_file.as_deref(), admin.log_retention_days)?;
+            Some((admin, log))
+        }
+        None => None,
+    };
     log::info!("Starting Rauthy on: {:?}", listen);
     if config.admin_token.is_none() {
         log::warn!(
@@ -250,7 +287,27 @@ pub async fn start(config: Config) -> Result<(), RauthyError> {
         );
     }
 
-    warp::serve(routes(config)).run(listen).await;
+    let (admin_token, trusted_proxies) =
+        (config.admin_token.clone(), config.trusted_proxies.clone());
+    let config = Arc::new(Mutex::new(config));
+    let access_log = admin.as_ref().map(|(_, log)| log.clone());
+    let auth_server = warp::serve(routes(
+        config.clone(),
+        admin_token,
+        trusted_proxies.clone(),
+        access_log,
+    ))
+    .run(listen);
+    match admin {
+        // On a port of its own because nginx forwards the visitor's path to this one: a page here
+        // would answer 200, which is how nginx is told to serve that path on every site.
+        Some((admin, log)) => {
+            log::info!("Starting the admin UI on: {:?}", admin.listen);
+            let ui = crate::admin::routes(config, log, trusted_proxies, admin.password);
+            tokio::join!(auth_server, warp::serve(ui).run(admin.listen));
+        }
+        None => auth_server.await,
+    }
     Ok(())
 }
 
@@ -260,10 +317,12 @@ pub async fn start(config: Config) -> Result<(), RauthyError> {
 /// which handler is a security decision here and not merely a wiring one: the last route matches
 /// anything and answers `200` to an authorized caller, so a named route that matches more of the
 /// url space than it means to hands out that `200` without asking anyone.
-fn routes(config: Config) -> impl Filter<Extract = impl Reply, Error = Rejection> + Clone {
-    let admin_token = config.admin_token.clone();
-    let trusted_proxies = config.trusted_proxies.clone();
-    let config = Arc::new(Mutex::new(config));
+pub fn routes(
+    config: Arc<Mutex<Config>>,
+    admin_token: Option<String>,
+    trusted_proxies: TrustedProxies,
+    access_log: Option<AccessLog>,
+) -> impl Filter<Extract = impl Reply, Error = Rejection> + Clone {
     let config = warp::any().map(move || Arc::clone(&config));
 
     // Its own lock, not the config's: a guesser must not end up queued behind a file write, and
@@ -287,7 +346,16 @@ fn routes(config: Config) -> impl Filter<Extract = impl Reply, Error = Rejection
     // reload that happens to have trailing path on it.
     let status_route = warp::path("status")
         .and(warp::path::end())
-        .map(|| StatusCode::OK);
+        .and(warp::header::headers_cloned())
+        .and_then(async |headers: HeaderMap| {
+            // Forwarded, so a visitor asked for some site's own /status. Answering 200 would tell
+            // nginx to serve that page to anybody.
+            if FORWARDED.iter().any(|name| headers.contains_key(*name)) {
+                Err(warp::reject::not_found())
+            } else {
+                Ok(StatusCode::OK)
+            }
+        });
     let reload_route = warp::path("reload")
         .and(warp::path::end())
         .and(admin_guard(admin_token.clone()))
@@ -315,10 +383,16 @@ fn routes(config: Config) -> impl Filter<Extract = impl Reply, Error = Rejection
     let origin = ips
         .and(warp::addr::remote())
         .and(warp::header::optional::<String>("host"))
-        .map(|client_ip, peer, host| Origin {
+        .and(warp::header::headers_cloned())
+        .map(|client_ip, peer, host, headers: HeaderMap| Origin {
             client_ip,
             peer,
             host,
+            // Not `header::optional`, which answers 400 to a value that isn't ascii. This is only
+            // for the log, so it must never decide whether a request gets in.
+            user_agent: headers
+                .get("user-agent")
+                .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned()),
         });
     let offered = warp::header::optional::<String>("authorization")
         .and(warp::header::optional::<String>("x-bypass-token"))
@@ -333,6 +407,7 @@ fn routes(config: Config) -> impl Filter<Extract = impl Reply, Error = Rejection
     let auth_route = warp::any()
         .and(config.clone())
         .and(throttle)
+        .and(warp::any().map(move || access_log.clone()))
         .and(origin)
         .and(offered)
         .and_then(auth);
@@ -410,7 +485,7 @@ fn commands_are_permitted(
     Err(AdminError::BadRequest(
         "Refusing to register a command while ADMIN_TOKEN is unset: the admin endpoints are then \
          guarded only by being on loopback, which a reverse proxy forwarding a request satisfies. \
-         Set ADMIN_TOKEN, or stop the server and let the cli edit the auth file directly."
+         Set ADMIN_TOKEN, or stop the server and let the cli edit the database directly."
             .to_string(),
     ))
 }
@@ -429,7 +504,7 @@ pub async fn reload_config(config: Arc<Mutex<Config>>) -> Result<StatusCode, Adm
 }
 
 /// Applies a change sent by the cli. While the server is running it is the only writer of the
-/// auth file, so the cli hands its edits here rather than editing the file underneath us.
+/// auth state, so the cli hands its edits here rather than changing the database underneath us.
 pub async fn mutate(body: Bytes, config: Arc<Mutex<Config>>) -> Result<StatusCode, AdminError> {
     let mutation: Mutation = parse_body(&body)?;
     let mut config = config.lock().await;
@@ -471,9 +546,45 @@ fn unauthorized(message: &str) -> Builder {
     builder
 }
 
+fn log_entry(
+    options: &AuthOptions,
+    origin: &Origin,
+    offered: &Offered,
+    authorized: &AuthenticationType,
+    user: Option<&Username>,
+) -> Entry {
+    let user = match authorized {
+        Unauthenticated => offered.claimed_username(),
+        // Nobody signed in for this one, so name everybody who has from that address.
+        ClientIp => origin
+            .client_ip
+            .and_then(|ip| options.ips.get(&ip))
+            .filter(|users| !users.is_empty())
+            .map(|users| {
+                let names: Vec<_> = users.iter().map(|u| u.to_string()).collect();
+                names.join(", ")
+            }),
+        _ => user.map(|u| u.to_string()),
+    };
+    Entry {
+        ip: origin.client_ip.map(|ip| ip.to_string()),
+        user,
+        outcome: match authorized {
+            Unauthenticated if offered.is_a_guess() => Outcome::Rejected,
+            Unauthenticated => Outcome::Prompted,
+            _ => Outcome::Allowed,
+        },
+        auth_type: (*authorized != Unauthenticated).then(|| authorized.as_str().to_string()),
+        host: origin.host.clone().unwrap_or_default(),
+        path: offered.loggable_path(options),
+        user_agent: origin.user_agent.clone().unwrap_or_default(),
+    }
+}
+
 async fn auth(
     config: Arc<Mutex<Config>>,
     throttle: Arc<Throttle>,
+    access_log: Option<AccessLog>,
     origin: Origin,
     offered: Offered,
 ) -> Result<impl Reply, warp::Rejection> {
@@ -509,6 +620,16 @@ async fn auth(
             "Refusing to check credentials from {}: too many wrong ones",
             ip
         );
+        if let Some(access_log) = &access_log {
+            let entry = log_entry(
+                &config.auth_options,
+                &origin,
+                &offered,
+                &Unauthenticated,
+                None,
+            );
+            access_log.record(entry);
+        }
         return Ok(unauthorized(&config.message)
             .body(String::new())
             .expect("a status and a string body are always a valid response"));
@@ -540,7 +661,7 @@ async fn auth(
     if authorized == Unauthenticated
         && let Some(credential) = offered.basic_credential()
     {
-        logged_in_user = config.auth_options.passwords.get(credential).cloned();
+        logged_in_user = config.auth_options.passwords.get(&credential).cloned();
         if logged_in_user.is_some() {
             log::debug!("Found basic auth user {:?}", logged_in_user);
             authorized = BasicAuth;
@@ -586,11 +707,19 @@ async fn auth(
     {
         log::debug!("Found user {:?}", user);
         // Only when it actually adds something: otherwise every request by an already known
-        // user rewrites the whole auth file, on the auth path, holding the lock.
+        // user rewrites the stored auth state, on the auth path, holding the lock.
         if let Some(client_ip) = client_ip
-            && config.auth_options.add_ip_and_user(client_ip, Some(&user))
+            && config
+                .auth_options
+                .ips
+                .get(&client_ip)
+                .is_none_or(|users| !users.contains(&user))
         {
-            config.write().await?;
+            let grant = Mutation::AddIp {
+                ip: client_ip,
+                username: Some(user.clone()),
+            };
+            config.apply([grant]).await?;
             log::info!(
                 "Successful Authentication for '{}' from '{}' - adding ip to allow list",
                 user,
@@ -614,6 +743,16 @@ async fn auth(
             Unauthenticated => {}
             _ => throttle.record_success(ip),
         }
+    }
+
+    if let Some(access_log) = &access_log {
+        access_log.record(log_entry(
+            &config.auth_options,
+            &origin,
+            &offered,
+            &authorized,
+            logged_in_user.as_ref(),
+        ));
     }
 
     let result = match authorized {
@@ -647,12 +786,10 @@ async fn auth(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::auth_options::AuthOptions;
-    use crate::config::trusted_proxies::TrustedProxies;
 
     const ADMIN_TOKEN: &str = "admin-secret";
 
-    /// A server with one user, one token, and X-Rauthy-User turned on. `auth_file: None` so that
+    /// A server with one user, one token, and X-Rauthy-User turned on. `db_file: None` so that
     /// nothing here writes to disk.
     fn test_config() -> Config {
         let mut auth_options = AuthOptions::default();
@@ -661,13 +798,64 @@ mod tests {
         Config {
             listen: "127.0.0.1:0".parse().unwrap(),
             message: "Rauthy says no!".to_string(),
-            auth_file: None,
+            db_file: None,
+            legacy_auth_file: None,
             auth_options,
             admin_token: Some(ADMIN_TOKEN.to_string()),
             include_user_header: true,
             ignore_ip: false,
             trusted_proxies: TrustedProxies::loopback(),
             ip_ttl: None,
+            admin: None,
+        }
+    }
+
+    fn routes(config: Config) -> impl Filter<Extract = impl Reply, Error = Rejection> + Clone {
+        let (token, proxies) = (config.admin_token.clone(), config.trusted_proxies.clone());
+        super::routes(Arc::new(Mutex::new(config)), token, proxies, None)
+    }
+
+    #[tokio::test]
+    async fn a_user_agent_that_is_not_ascii_does_not_stop_a_login() {
+        let response = warp::test::request()
+            .path("/")
+            .header("x-bypass-token", "s3cret")
+            .header(
+                "user-agent",
+                HeaderValue::from_bytes("Café/1.0".as_bytes()).unwrap(),
+            )
+            .reply(&routes(test_config()))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_login_that_could_not_be_stored_does_not_allow_the_address() {
+        let mut config = test_config();
+        config.db_file = Some("/nonexistent/rauthy.db".into());
+        let config = Arc::new(Mutex::new(config));
+        let filter = super::routes(Arc::clone(&config), None, TrustedProxies::loopback(), None);
+        let response = warp::test::request()
+            .path("/")
+            .remote_addr("203.0.113.9:1000".parse().unwrap())
+            .header("x-bypass-token", "s3cret")
+            .reply(&filter)
+            .await;
+        assert_ne!(response.status(), StatusCode::OK);
+        assert!(config.lock().await.auth_options.ips.is_empty());
+    }
+
+    /// nginx forwards the path the visitor asked for, so this is somebody's own /status page.
+    #[tokio::test]
+    async fn a_forwarded_status_request_is_an_auth_check() {
+        let filter = routes(test_config());
+        for header in FORWARDED {
+            let forwarded = warp::test::request()
+                .path("/status")
+                .header(header, "203.0.113.9")
+                .reply(&filter)
+                .await;
+            assert_eq!(forwarded.status(), StatusCode::UNAUTHORIZED, "{}", header);
         }
     }
 
@@ -704,8 +892,8 @@ mod tests {
     }
 
     /// A username is echoed back as X-Rauthy-User, so one that no header can carry used to panic
-    /// the handler - on *every* request by that user, because the name was already in the auth
-    /// file by then. Refused where it is created, and survived where it is used.
+    /// the handler - on *every* request by that user, because the name was already stored
+    /// by then. Refused where it is created, and survived where it is used.
     #[tokio::test]
     async fn a_username_no_header_can_carry_is_refused_and_never_panics() {
         let filter = routes(test_config());
@@ -724,7 +912,7 @@ mod tests {
             created.body()
         );
 
-        // One that got in before the check existed, or by a hand-edit of the auth file: the auth
+        // One that got in before the check existed, or by a hand-edit of the database: the auth
         // decision still has to reach nginx, just without the header it cannot express.
         let mut config = test_config();
         config

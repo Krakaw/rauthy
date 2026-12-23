@@ -2,3 +2,6 @@ target
 scripts
 .env
 .idea
+auth.json
+*.db
+*.db-*

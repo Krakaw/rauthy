@@ -1,9 +1,12 @@
+mod access_log;
+mod admin;
 mod cli;
 mod client;
 mod config;
 mod error;
 mod protocol;
 mod server;
+mod store;
 
 use crate::client::Delivery;
 use crate::config::mutation::Mutation;
@@ -30,16 +33,16 @@ async fn main() -> Result<(), RauthyError> {
 }
 
 /// Hands the change to a running server when there is one, so that the server remains the only
-/// writer of the auth file. With nothing listening there is no in-memory state to contradict, so
-/// editing the file directly is safe.
+/// writer of the database. With nothing listening there is no in-memory state to contradict, so
+/// editing the database directly is safe.
 async fn deliver(config: &mut Config, mutation: Mutation) -> Result<(), RauthyError> {
     match client::send(config.listen, config.admin_token.as_deref(), &mutation).await? {
         Delivery::Applied => log::info!("Server applied: {}", mutation),
         Delivery::NothingListening => {
-            // Only now is the file ours to read: with a server up it owns both the file and the
+            // Only now is the database ours to read: with a server up it owns both it and the
             // state, and we never touched either.
             config.load().await?;
-            log::info!("No server running, editing the auth file: {}", mutation);
+            log::info!("No server running, editing the database: {}", mutation);
             config.apply([mutation]).await?;
         }
     }

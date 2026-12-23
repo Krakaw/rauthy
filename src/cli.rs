@@ -11,7 +11,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// should start the server instead.
 ///
 /// Infallible: every argument is validated by the spec in [`command`], so a value read here is
-/// already a parsed `IpAddr` or `Regex`, and clap has enforced that exactly one action was asked
+/// already a parsed `IpAddr`, and clap has enforced that exactly one action was asked
 /// for. Bad input is reported by clap as a usage error, before this is reached.
 pub fn mutation_from(matches: &ArgMatches) -> Option<Mutation> {
     match matches.subcommand() {
@@ -96,7 +96,7 @@ fn ip_mutation(matches: &ArgMatches) -> Mutation {
 ///
 /// Checked by the argument spec rather than by the builders above, so that a name which would
 /// break every later request by that user is reported as a usage error - before it is written to
-/// the auth file, where nothing but a hand-edit gets it out again.
+/// the database, where nothing but a hand-edit gets it out again.
 fn username_value(raw: &str) -> Result<String, String> {
     // Trimmed to match what POST /user stores, so the two ways in cannot produce two users.
     let name = raw.trim();
@@ -124,18 +124,21 @@ pub fn command() -> Command {
              \n\
              Run with no subcommand to start the server. Each subcommand makes one change and \
              exits. If a server is listening on $LISTEN the change is handed to it, so it takes \
-             effect immediately and the server writes the auth file; only when nothing is \
-             listening does the cli edit $AUTH_FILE itself. That way the running server is always \
-             the sole writer of the file and can never be out of step with it.",
+             effect immediately and the server stores it; only when nothing is listening does the \
+             cli edit $DB_FILE itself. That way the running server is always the sole writer of \
+             that state and can never be out of step with it.",
         )
         .after_help("Run `rauthy --help` for environment variables, endpoints and examples.")
         .after_long_help(
             "ENVIRONMENT (read from the environment or a .env file):\n  \
                LISTEN              Address to bind, and the address the subcommands send \
                                    changes to [default: 127.0.0.1:3031]\n  \
-               AUTH_FILE           JSON file storing users/tokens/IPs/domains. Without it \
-                                   nothing is persisted, so changes last only until the \
-                                   server stops\n  \
+               DB_FILE             SQLite file storing users, tokens, IPs, commands and the \
+                                   access log [default: rauthy.db beside AUTH_FILE]. With \
+                                   neither set nothing is persisted, so changes last only \
+                                   until the server stops\n  \
+               AUTH_FILE           The JSON file older versions used. Imported once, when \
+                                   DB_FILE is first created, and not read or written after\n  \
                BASIC_AUTH_MESSAGE  WWW-Authenticate realm message [default: \"Rauthy says no!\"]\n  \
                INCLUDE_USER_HEADER Return the matched username as X-Rauthy-User [default: false]\n  \
                IGNORE_IP           Never auto-authorize by client IP [default: false]\n  \
@@ -147,11 +150,16 @@ pub fn command() -> Command {
                TRUSTED_PROXIES     Comma separated addresses and cidr blocks whose \
                                    X-Forwarded-For is read. Everyone else is judged by the \
                                    address they connect from [default: 127.0.0.0/8, ::1]\n  \
+               ADMIN_LISTEN        Address for the admin UI, e.g. 127.0.0.1:3032. Unset, there \
+                                   is no UI and no access log\n  \
+               ADMIN_PASSWORD      Password for the admin UI (username `admin`), 12 or more \
+                                   characters. Required with ADMIN_LISTEN\n  \
+               LOG_RETENTION_DAYS  Days the access log is kept [default: 30]\n  \
                RUST_LOG            Log level: error|warn|info|debug|trace [default: info]\n\
              \n\
              ENDPOINTS:\n  \
-               GET /status         Health check, always 200\n  \
-               GET /reload         Re-read AUTH_FILE from disk, for hand-edits (admin)\n  \
+               GET /status         Health check: 200, unless a proxy forwarded the request\n  \
+               GET /reload         Re-read DB_FILE, for hand-edits (admin)\n  \
                POST /mutate        Apply one change from the cli (admin)\n  \
                POST /user          Add a user as JSON: {username, password?, token?, \
                                    command?}; 201 on success (admin)\n  \
@@ -281,7 +289,7 @@ pub fn command() -> Command {
                      Because of that, a running server refuses to register one unless ADMIN_TOKEN \
                      is set: without it the admin endpoints are guarded only by being on \
                      loopback, which a reverse proxy forwarding a request satisfies. Set \
-                     ADMIN_TOKEN, or stop the server so the cli edits the auth file directly.",
+                     ADMIN_TOKEN, or stop the server so the cli edits the database directly.",
                 )
                 .after_help(
                     "Examples:\n  \
@@ -330,7 +338,7 @@ pub fn command() -> Command {
                      Set IP_TTL so entries expire on their own - a dynamic address changes hands, \
                      and whoever gets it next inherits the access. The clock starts when the entry \
                      is granted and is not extended by using it, so a user re-authenticates once \
-                     per IP_TTL. Entries from an auth file written before rauthy recorded grant \
+                     per IP_TTL. Entries imported from before rauthy recorded grant \
                      times have no age and never expire; clear them with -C to start fresh. Set \
                      IGNORE_IP=true to disable IP auth entirely.",
                 )

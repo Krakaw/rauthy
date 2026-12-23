@@ -14,9 +14,9 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What became of a change the cli tried to hand to a server.
 pub enum Delivery {
-    /// The server applied it and wrote the auth file.
+    /// The server applied it and stored it.
     Applied,
-    /// Nothing was listening, so the caller may write the auth file itself.
+    /// Nothing was listening, so the caller may write the database itself.
     NothingListening,
 }
 
@@ -34,7 +34,7 @@ fn dial_address(listen: SocketAddr) -> SocketAddr {
     }
 }
 
-/// Hands `mutation` to a running server so that it, and only it, writes the auth file.
+/// Hands `mutation` to a running server so that it, and only it, writes the database.
 pub async fn send(
     listen: SocketAddr,
     admin_token: Option<&str>,
@@ -54,9 +54,9 @@ pub async fn send(
     .map_err(|_| RauthyError::Client(format!("Timed out talking to {}", addr)))?
 }
 
-/// `Ok(None)` when nothing is listening — the caller's cue that it is safe to edit the auth file
+/// `Ok(None)` when nothing is listening — the caller's cue that it is safe to edit the database
 /// directly. Every other failure is an error rather than a fallback: if something *is* answering
-/// on that port, editing the file behind its back would be lost the moment it writes.
+/// on that port, editing the database behind its back would be lost the moment it writes.
 async fn connect(addr: SocketAddr) -> Result<Option<TcpStream>, RauthyError> {
     match TcpStream::connect(addr).await {
         Ok(stream) => Ok(Some(stream)),
